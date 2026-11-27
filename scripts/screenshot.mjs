@@ -10,13 +10,61 @@ import { run } from "./package.mjs";
 // ponytail: this lock serializes our requests, not simultaneous Steam screenshot requests.
 export const CAPTURE_SCRIPT = `
 export LC_ALL=C
-export DISPLAY="\${DISPLAY:-:0}"
 umask 077
-runtime="\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+uid=$(id -u)
+runtime="\${XDG_RUNTIME_DIR:-/run/user/$uid}"
 test -d "$runtime" && test -O "$runtime" || { echo '找不到当前用户的图形会话。' >&2; exit 1; }
+export XDG_RUNTIME_DIR="$runtime"
+
+if ! session=$(loginctl show-seat seat0 -p ActiveSession --value) || [[ -z "$session" ]] ||
+    ! properties=$(loginctl show-session "$session" -p User -p Desktop) ||
+    ! grep -Fxq "User=$uid" <<< "$properties"; then
+  echo '找不到当前用户的活动图形会话，请唤醒 Deck 并确认 SSH 登录用户。' >&2
+  exit 1
+fi
 exec 9>"$runtime/grip-screenshot.lock"
 flock -n 9 || { echo '已有截图任务，请稍后重试。' >&2; exit 1; }
-xprop -root GAMESCOPE_FOCUSED_APP | grep -q ' = ' || { echo '请保持 Steam Deck 唤醒并处于游戏模式。' >&2; exit 1; }
+
+send_png() {
+  local active
+  if ! active=$(loginctl show-seat seat0 -p ActiveSession --value) || [[ "$active" != "$session" ]]; then
+    echo '截图期间 Deck 图形会话已切换，请重试。' >&2
+    exit 1
+  fi
+  cat -- "$1"
+}
+
+desktop=$(sed -n 's/^Desktop=//p' <<< "$properties")
+case "$desktop" in
+  KDE)
+    directory=$(mktemp -d "$runtime/grip-screenshot.XXXXXX")
+    trap 'rm -rf -- "$directory"' EXIT
+    shot="$directory/screen.png"
+    # The systemd user manager supplies KDE's graphical session environment.
+    if ! systemd-run --user --quiet --wait --pipe --collect --property=RuntimeMaxSec=15s \\
+        spectacle --new-instance --background --nonotify --fullscreen --output "$shot" >&2 ||
+        [[ ! -s "$shot" ]]; then
+      echo '桌面模式截图失败，请确认桌面已唤醒并可运行 Spectacle。' >&2
+      exit 1
+    fi
+    send_png "$shot"
+    exit 0
+    ;;
+  gamescope) ;;
+  *) echo '当前图形会话不支持截图，请进入游戏模式或 KDE 桌面。' >&2; exit 1 ;;
+esac
+
+# Valve exposes the display chosen by Gamescope in this environment file.
+unset DISPLAY XAUTHORITY
+if [[ -f "$runtime/gamescope-environment" ]]; then
+  while IFS= read -r setting; do
+    case "$setting" in
+      DISPLAY=*|XAUTHORITY=*) export "$setting" ;;
+    esac
+  done < "$runtime/gamescope-environment"
+fi
+export DISPLAY="\${DISPLAY:-:0}"
+xprop -root GAMESCOPE_FOCUSED_APP | grep -q ' = ' || { echo '无法访问 Gamescope 显示，请确认 Deck 已唤醒并进入游戏模式。' >&2; exit 1; }
 pending=$(xprop -root GAMESCOPECTRL_REQUEST_SCREENSHOT GAMESCOPECTRL_DEBUG_REQUEST_SCREENSHOT)
 if [[ "$pending" == *' = '* ]]; then
   echo 'Steam 正在截图，请稍后重试。' >&2
@@ -34,7 +82,7 @@ deadline=$((SECONDS + 15))
 while (( SECONDS < deadline )); do
   pending=$(xprop -root GAMESCOPECTRL_REQUEST_SCREENSHOT)
   if [[ "$pending" != *' = '* && "$(stat -c '%y:%s' "$shot")" != "$before" && "$(tail -c 12 "$shot" | od -An -tx1 | tr -d ' \\n')" == '0000000049454e44ae426082' ]]; then
-    cat -- "$shot"
+    send_png "$shot"
     exit 0
   fi
   sleep 0.1

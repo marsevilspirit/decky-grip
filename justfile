@@ -6,7 +6,7 @@ default:
 deploy host="deck":
     node scripts/deploy.mjs "$1"
 
-# Copy the Deck's complete Gaming Mode screen to the Mac image clipboard.
+# Copy the Deck's full Gaming Mode or desktop screen to the Mac image clipboard.
 [positional-arguments]
 screenshot host="deck":
     node scripts/screenshot.mjs "$1"

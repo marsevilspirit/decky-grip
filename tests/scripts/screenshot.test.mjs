@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
-import { dirname } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { quote, SSH_OPTIONS } from "../../scripts/deploy.mjs";
 import {
@@ -137,6 +145,141 @@ test("clipboard failure propagates while still removing the temporary PNG and di
     unavailable,
   );
   await assert.rejects(stat(dirname(imagePath)), { code: "ENOENT" });
+});
+
+test("capture script selects the active Deck graphics session", async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "grip-capture-test-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const fixture = join(runtime, "fixture.png");
+  const gameEnv = join(runtime, "gamescope-environment");
+  await writeFile(fixture, png);
+  await writeFile(
+    gameEnv,
+    "DISPLAY=:7\nXAUTHORITY=/gamescope auth\nPATH=/unused\n",
+  );
+  const programs = {
+    loginctl: `case "$1 $2" in
+  "show-seat seat0")
+    if [[ -e "$XDG_RUNTIME_DIR/switched" ]]; then
+      printf '43\\n'
+    else
+      printf '%s\\n' "$TEST_SESSION"
+    fi
+    ;;
+  "show-session 42") printf 'User=%s\\nDesktop=%s\\nType=%s\\n' "$TEST_UID" "$TEST_DESKTOP" "$TEST_TYPE" ;;
+  *) exit 2 ;;
+esac`,
+    flock: "exit 0",
+    "systemd-run": `[[ "$*" == *"spectacle --new-instance --background --nonotify --fullscreen --output "* ]] || exit 2
+printf 'Spectacle output\\n'
+cp "$TEST_PNG" "\${!#}"
+[[ "$TEST_SWITCH_SESSION" != yes ]] || touch "$XDG_RUNTIME_DIR/switched"
+exit "$TEST_CAPTURE_STATUS"`,
+    xprop: `printf 'xprop display=%s authority=%s\\n' "$DISPLAY" "\${XAUTHORITY:-}" >&2
+case "$*" in
+  "-root GAMESCOPE_FOCUSED_APP") printf 'GAMESCOPE_FOCUSED_APP(CARDINAL) = 1\\n' ;;
+  "-root GAMESCOPECTRL_REQUEST_SCREENSHOT GAMESCOPECTRL_DEBUG_REQUEST_SCREENSHOT")
+    printf 'GAMESCOPECTRL_REQUEST_SCREENSHOT(CARDINAL) = 3\\n' ;;
+  *) exit 2 ;;
+esac`,
+  };
+  for (const [name, body] of Object.entries(programs)) {
+    await writeFile(join(runtime, name), `#!/bin/bash\n${body}\n`, {
+      mode: 0o700,
+    });
+  }
+
+  function capture(overrides = {}) {
+    return spawnSync("bash", ["-euo", "pipefail", "-c", CAPTURE_SCRIPT], {
+      env: {
+        ...process.env,
+        PATH: `${runtime}:${process.env.PATH}`,
+        XDG_RUNTIME_DIR: runtime,
+        DISPLAY: "localhost:10",
+        XAUTHORITY: "/ssh",
+        TEST_SESSION: "42",
+        TEST_UID: String(process.getuid()),
+        TEST_DESKTOP: "KDE",
+        TEST_TYPE: "wayland",
+        TEST_PNG: fixture,
+        TEST_CAPTURE_STATUS: "0",
+        TEST_SWITCH_SESSION: "no",
+        ...overrides,
+      },
+      timeout: 5_000,
+    });
+  }
+
+  for (const type of ["wayland", "x11"]) {
+    await t.test(
+      `captures KDE ${type} with a stale Gamescope session file`,
+      () => {
+        const { status, stdout, stderr } = capture({ TEST_TYPE: type });
+        assert.equal(status, 0, stderr.toString());
+        assert.deepEqual(stdout, png);
+        assert.equal(stderr.toString(), "Spectacle output\n");
+      },
+    );
+  }
+  await t.test(
+    "keeps failed desktop captures off stdout and removes their files",
+    async () => {
+      const { status, stdout, stderr } = capture({ TEST_CAPTURE_STATUS: "1" });
+      assert.equal(status, 1);
+      assert.equal(stdout.length, 0);
+      assert.match(stderr.toString(), /桌面模式截图失败/);
+      const entries = await readdir(runtime, { withFileTypes: true });
+      assert.deepEqual(
+        entries.filter((entry) => entry.isDirectory()),
+        [],
+      );
+    },
+  );
+  await t.test("ignores a background Gamescope session from a console", () => {
+    const { status, stdout, stderr } = capture({
+      TEST_DESKTOP: "",
+      TEST_TYPE: "tty",
+    });
+    assert.equal(status, 1);
+    assert.equal(stdout.length, 0);
+    assert.match(stderr.toString(), /当前图形会话不支持截图/);
+    assert.doesNotMatch(stderr.toString(), /xprop|Spectacle/);
+  });
+  await t.test(
+    "uses the Gamescope display or the legacy local default",
+    async () => {
+      const current = capture({ TEST_DESKTOP: "gamescope" });
+      assert.match(
+        current.stderr.toString(),
+        /xprop display=:7 authority=\/gamescope auth/,
+      );
+      assert.match(current.stderr.toString(), /Steam 正在截图/);
+      await rm(gameEnv);
+      const legacy = capture({ TEST_DESKTOP: "gamescope" });
+      assert.match(legacy.stderr.toString(), /xprop display=:0 authority=\n/);
+      assert.match(legacy.stderr.toString(), /Steam 正在截图/);
+    },
+  );
+  await t.test("rejects missing or other users' foreground sessions", () => {
+    for (const overrides of [{ TEST_SESSION: "" }, { TEST_UID: "99999" }]) {
+      const { status, stdout, stderr } = capture(overrides);
+      assert.equal(status, 1);
+      assert.equal(stdout.length, 0);
+      assert.match(stderr.toString(), /找不到当前用户的活动图形会话/);
+      assert.doesNotMatch(stderr.toString(), /xprop|Spectacle/);
+    }
+  });
+  await t.test(
+    "discards a screenshot after the foreground session changes",
+    () => {
+      const { status, stdout, stderr } = capture({
+        TEST_SWITCH_SESSION: "yes",
+      });
+      assert.equal(status, 1);
+      assert.equal(stdout.length, 0);
+      assert.match(stderr.toString(), /截图期间 Deck 图形会话已切换/);
+    },
+  );
 });
 
 test("capture script parses as Bash and gates full-composition output on a new completed PNG", () => {
