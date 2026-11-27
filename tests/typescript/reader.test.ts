@@ -26,10 +26,14 @@ interface FakeAnchorRoot extends Partial<HTMLElement> {
 
 function makeAnchorDom() {
   let treeWalkerCalls = 0;
+  let visualScale = 1;
   let scroller: HTMLElement;
   const sections: HTMLElement[] = [];
   const document = {
-    defaultView: { NodeFilter: { SHOW_TEXT: 4 } },
+    defaultView: {
+      NodeFilter: { SHOW_TEXT: 4 },
+      getComputedStyle: () => ({ zoom: "1" }),
+    },
     createTreeWalker: (root: FakeAnchorRoot) => {
       treeWalkerCalls += 1;
       let index = 0;
@@ -45,11 +49,12 @@ function makeAnchorDom() {
         },
         getBoundingClientRect: () =>
           ({
-            bottom: selected.contentBottom - scroller.scrollTop,
-            height: selected.contentBottom - selected.contentTop,
+            bottom: (selected.contentBottom - scroller.scrollTop) * visualScale,
+            height:
+              (selected.contentBottom - selected.contentTop) * visualScale,
             left: 0,
             right: 500,
-            top: selected.contentTop - scroller.scrollTop,
+            top: (selected.contentTop - scroller.scrollTop) * visualScale,
             width: 500,
           }) as DOMRect,
       };
@@ -64,7 +69,14 @@ function makeAnchorDom() {
   scroller = {
     clientHeight: 100,
     getBoundingClientRect: () =>
-      ({ bottom: 100, height: 100, top: 0 }) as DOMRect,
+      ({
+        bottom: 100 * visualScale,
+        height: 100 * visualScale,
+        top: 0,
+      }) as DOMRect,
+    offsetHeight: 100,
+    ownerDocument: document,
+    parentElement: null,
     scrollHeight: 1_000,
     scrollTop: 0,
   } as unknown as HTMLElement;
@@ -96,6 +108,9 @@ function makeAnchorDom() {
     addSection,
     content,
     scroller,
+    setVisualScale: (scale: number) => {
+      visualScale = scale;
+    },
     treeWalkerCalls: () => treeWalkerCalls,
   };
 }
@@ -158,6 +173,19 @@ describe("GRIP Reader helpers", () => {
       });
       expect(dom.scroller.scrollTop).toBe(original);
     }
+  });
+
+  it("captures the settled text offset during Steam's entrance transform", () => {
+    const dom = makeAnchorDom();
+    dom.addSection("1", [{ bottom: 330, text: "同一段落", top: 300 }]);
+    dom.scroller.scrollTop = 240;
+    dom.setVisualScale(0.95);
+
+    expect(captureReaderPosition(dom.scroller, dom.content)).toMatchObject({
+      scrollTop: 240,
+      anchorText: "同一段落",
+      anchorOffset: 60,
+    });
   });
 
   it("indexes each mounted section once across repeated saves and restores", () => {

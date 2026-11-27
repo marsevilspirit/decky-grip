@@ -35,6 +35,46 @@ const expectChoiceInsideList = async (choice: Locator) => {
     .toBe(true);
 };
 
+test("closing saves the visible position before removing image retry controls", async ({
+  page,
+}) => {
+  await page.route("**/image-ready", (route) => route.abort());
+  await openReader(page);
+  const article = reader(page);
+  const paragraph = article.getByText(
+    "离线图片后的精确命中，图片解码后仍然可见。",
+  );
+  await paragraph.scrollIntoViewIfNeeded();
+  await expect(
+    article.getByRole("button", { name: "重试图片：延迟解码的离线长图" }),
+  ).toBeVisible();
+  await article.focus();
+
+  const beforeClose = await article.evaluate((scroller) => {
+    const paragraph = scroller.querySelector("[data-fixture-hit]")!;
+    scroller.scrollTop +=
+      paragraph.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top -
+      18;
+    const scrollTop = scroller.scrollTop;
+    scroller.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    return scrollTop;
+  });
+  await expect(article).toHaveCount(0);
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const position = localStorage.getItem(
+          "grip-browser:position:1113000:3414883877",
+        );
+        return position ? JSON.parse(position).scrollTop : null;
+      }),
+    )
+    .toBe(beforeClose);
+});
+
 test("1280×800: native dialog layout stacks the empty reader message and return button", async ({
   page,
 }) => {

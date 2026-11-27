@@ -659,6 +659,83 @@ export function GuideReaderPage({
     };
   }, [loaded?.guide]);
 
+  const persistPosition = useCallback(
+    async (
+      capturedPosition?: ReturnType<typeof captureReaderPosition>,
+    ): Promise<boolean> => {
+      if (
+        !checkpoint.canPersist ||
+        !identity ||
+        !scrollerRef.current ||
+        !contentRef.current
+      ) {
+        return true;
+      }
+      const captured =
+        capturedPosition ??
+        captureReaderPosition(
+          scrollerRef.current,
+          contentRef.current,
+          readerRef.current?.viewport.anchors ?? undefined,
+        );
+      const signature = JSON.stringify(captured);
+      if (latestQueuedSaveRef.current?.signature === signature) {
+        return latestQueuedSaveRef.current.promise;
+      }
+      if (
+        pendingSaveCountRef.current === 0 &&
+        signature === lastSavedSignatureRef.current
+      ) {
+        return true;
+      }
+      const token = {};
+      pendingSaveCountRef.current += 1;
+      const operation = cache
+        .savePosition(identity, captured)
+        .then(() => {
+          lastSavedSignatureRef.current = signature;
+          setSaveError(null);
+          return true;
+        })
+        .catch((reason: unknown) => {
+          setSaveError(errorMessage(reason));
+          return false;
+        })
+        .finally(() => {
+          pendingSaveCountRef.current -= 1;
+          if (latestQueuedSaveRef.current?.token === token) {
+            latestQueuedSaveRef.current = null;
+          }
+        });
+      latestQueuedSaveRef.current = { signature, promise: operation, token };
+      return operation;
+    },
+    [cache, checkpoint, identity?.appId, identity?.guideId],
+  );
+
+  // Flush before viewport disposal removes image retry controls and shifts the article.
+  useLayoutEffect(
+    () => () => {
+      if (saveTimerRef.current !== null) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (checkpoint.canPersist) {
+        void persistPosition();
+      } else if (identity && loadedRef.current?.position) {
+        performance.failIdentity(identity, "页面在阅读位置稳定前关闭");
+      }
+      readerRef.current?.positioning.cancelRestore();
+    },
+    [
+      checkpoint,
+      identity?.appId,
+      identity?.guideId,
+      performance,
+      persistPosition,
+    ],
+  );
+
   useLayoutEffect(() => {
     const scroller = scrollerRef.current;
     const content = contentRef.current;
@@ -725,60 +802,6 @@ export function GuideReaderPage({
     return () => cancelAnimationFrame(animationFrame);
   }, [identity?.appId, identity?.guideId, loaded?.guide, performance]);
 
-  const persistPosition = useCallback(
-    async (
-      capturedPosition?: ReturnType<typeof captureReaderPosition>,
-    ): Promise<boolean> => {
-      if (
-        !checkpoint.canPersist ||
-        !identity ||
-        !scrollerRef.current ||
-        !contentRef.current
-      ) {
-        return true;
-      }
-      const captured =
-        capturedPosition ??
-        captureReaderPosition(
-          scrollerRef.current,
-          contentRef.current,
-          readerRef.current?.viewport.anchors ?? undefined,
-        );
-      const signature = JSON.stringify(captured);
-      if (latestQueuedSaveRef.current?.signature === signature) {
-        return latestQueuedSaveRef.current.promise;
-      }
-      if (
-        pendingSaveCountRef.current === 0 &&
-        signature === lastSavedSignatureRef.current
-      ) {
-        return true;
-      }
-      const token = {};
-      pendingSaveCountRef.current += 1;
-      const operation = cache
-        .savePosition(identity, captured)
-        .then(() => {
-          lastSavedSignatureRef.current = signature;
-          setSaveError(null);
-          return true;
-        })
-        .catch((reason: unknown) => {
-          setSaveError(errorMessage(reason));
-          return false;
-        })
-        .finally(() => {
-          pendingSaveCountRef.current -= 1;
-          if (latestQueuedSaveRef.current?.token === token) {
-            latestQueuedSaveRef.current = null;
-          }
-        });
-      latestQueuedSaveRef.current = { signature, promise: operation, token };
-      return operation;
-    },
-    [cache, checkpoint, identity?.appId, identity?.guideId],
-  );
-
   useEffect(() => {
     // An update can finish after this reader was closed and reopened with its old warm snapshot.
     if (
@@ -826,11 +849,6 @@ export function GuideReaderPage({
     }
   };
 
-  const cancelRestore = useCallback(
-    () => readerRef.current?.positioning.cancelRestore(),
-    [],
-  );
-
   const failAndCancelRestore = useCallback((reason: string) => {
     readerRef.current?.positioning.cancelRestore(reason);
   }, []);
@@ -867,29 +885,6 @@ export function GuideReaderPage({
     imageHydrator,
     imageCacheControl,
   ]);
-
-  useLayoutEffect(
-    () => () => {
-      if (saveTimerRef.current !== null) {
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      if (checkpoint.canPersist) {
-        void persistPosition();
-      } else if (identity && loadedRef.current?.position) {
-        performance.failIdentity(identity, "页面在阅读位置稳定前关闭");
-      }
-      cancelRestore();
-    },
-    [
-      cancelRestore,
-      checkpoint,
-      identity?.appId,
-      identity?.guideId,
-      performance,
-      persistPosition,
-    ],
-  );
 
   const onScroll = () => {
     scheduleViewport();

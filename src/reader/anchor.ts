@@ -30,6 +30,32 @@ function textRect(node: Text): DOMRect {
   return range.getBoundingClientRect();
 }
 
+function viewportScales(scroller: HTMLElement, viewport: DOMRect) {
+  const height = scroller.offsetHeight;
+  const visualScale =
+    height > 0 && viewport.height > 0 ? viewport.height / height : 1;
+  if (
+    "currentCSSZoom" in scroller &&
+    typeof scroller.currentCSSZoom === "number" &&
+    scroller.currentCSSZoom > 0
+  ) {
+    return { visualScale, cssZoom: scroller.currentCSSZoom };
+  }
+
+  const view = scroller.ownerDocument.defaultView;
+  let cssZoom = 1;
+  if (view?.getComputedStyle) {
+    for (
+      let element: HTMLElement | null = scroller;
+      element;
+      element = element.parentElement
+    ) {
+      cssZoom *= Number(view.getComputedStyle(element).zoom) || 1;
+    }
+  }
+  return { visualScale, cssZoom };
+}
+
 function isVisible(rect: DOMRect, viewport: DOMRect): boolean {
   return rect.bottom > viewport.top + 1 && rect.top < viewport.bottom - 1;
 }
@@ -252,11 +278,13 @@ export function captureReaderPosition(
   const anchor = index.firstVisible(viewport) ?? index.nearest(viewport);
   if (anchor) {
     const rect = textRect(anchor.node);
+    const { visualScale, cssZoom } = viewportScales(scroller, viewport);
     return {
       scrollTop: scroller.scrollTop,
       sectionId: anchor.sectionId,
       anchorText: anchorKey(anchor.normalized),
-      anchorOffset: rect.top - viewport.top,
+      // Keep offsets in the settled viewport, at the same CSS zoom as older bookmarks.
+      anchorOffset: ((rect.top - viewport.top) * cssZoom) / visualScale,
     };
   }
 
@@ -290,38 +318,33 @@ export function restoreReaderPosition(
   position: ReaderPosition,
   existingIndex?: ReaderAnchorIndex,
 ): number {
-  const maxScrollTop = Math.max(
-    0,
-    scroller.scrollHeight - scroller.clientHeight,
-  );
-  scroller.scrollTop = Math.min(position.scrollTop, maxScrollTop);
-
-  if (!position.anchorText) {
-    return scroller.scrollTop;
+  const currentScrollTop = scroller.scrollTop;
+  let target = position.scrollTop;
+  if (position.anchorText) {
+    const index = anchorIndex(content, existingIndex);
+    const viewport = scroller.getBoundingClientRect();
+    const { visualScale, cssZoom } = viewportScales(scroller, viewport);
+    const savedOffset = position.anchorOffset / cssZoom;
+    const candidateScrollTops = index
+      .candidates(position.anchorText, position.sectionId)
+      .map(({ node }) => {
+        const offset = (textRect(node).top - viewport.top) / visualScale;
+        return currentScrollTop + offset - savedOffset;
+      });
+    const anchoredScrollTop = closestAnchorScrollTop(
+      candidateScrollTops,
+      position.scrollTop,
+    );
+    // Keep the original scroll value when the anchor differs only by device-pixel rounding.
+    if (
+      anchoredScrollTop !== null &&
+      Math.abs(anchoredScrollTop - target) > 1
+    ) {
+      target = anchoredScrollTop;
+    }
   }
 
-  const index = anchorIndex(content, existingIndex);
-  const viewport = scroller.getBoundingClientRect();
-  const candidateScrollTops = index
-    .candidates(position.anchorText, position.sectionId)
-    .map((candidate) => {
-      const rect = textRect(candidate.node);
-      return (
-        scroller.scrollTop + rect.top - viewport.top - position.anchorOffset
-      );
-    });
-  const anchoredScrollTop = closestAnchorScrollTop(
-    candidateScrollTops,
-    position.scrollTop,
-  );
-  if (anchoredScrollTop === null) {
-    return scroller.scrollTop;
-  }
-
-  const target = Math.max(0, Math.min(anchoredScrollTop, maxScrollTop));
-  // Steam's fractional UI scale can round a tiny correction down by a device pixel on every reopen.
-  if (Math.abs(scroller.scrollTop - target) > 1) {
-    scroller.scrollTop = target;
-  }
+  // The browser's scroll limit can include a fraction that scrollHeight and clientHeight round away.
+  if (target !== currentScrollTop) scroller.scrollTop = target;
   return scroller.scrollTop;
 }

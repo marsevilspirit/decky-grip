@@ -202,6 +202,34 @@ describe("shared reader layout lifecycle", () => {
     expect(resize.disconnect).not.toHaveBeenCalled();
   });
 
+  it("settles an exact fractional scroll bookmark at the bottom without a text anchor", async () => {
+    content.insertAdjacentHTML(
+      "beforeend",
+      '<section data-guide-section-id="2"><p>后续章节</p></section>',
+    );
+    viewport.syncSections();
+    const restored = callbacks();
+    positioning.restore(
+      {
+        ...snapshot,
+        position: {
+          scrollTop: 2601.25,
+          sectionId: null,
+          anchorText: null,
+          anchorOffset: 0,
+          updatedAt: 1,
+        },
+      },
+      restored,
+    );
+    frame();
+    frame();
+    expect(scroller.scrollTop).toBe(2601.25);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(restored.onOutcome).toHaveBeenCalledExactlyOnceWith("restored");
+    expect(checkpoint.canPersist).toBe(true);
+  });
+
   it("cancels operation timers and frames without allowing late callbacks to detach newer work", () => {
     const timeout = vi.spyOn(globalThis, "setTimeout");
     const deadline = () =>

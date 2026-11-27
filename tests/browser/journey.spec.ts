@@ -62,6 +62,10 @@ async function expectRestored(page: Page, position: ReaderPosition) {
       ),
     )
     .toBeLessThanOrEqual(2);
+  await expectRestoredAnchor(page, position);
+}
+
+async function expectRestoredAnchor(page: Page, position: ReaderPosition) {
   // The bookmark must restore the actual text line, not merely replay a scroll number.
   const anchor = reader(page).getByText(position.anchorText!, { exact: true });
   await expect(anchor).toBeInViewport();
@@ -131,6 +135,73 @@ test("closing, reopening and reloading consume the bookmark saved by the reader"
   expect((await savedPosition(page, guideA))?.anchorText).toBe(
     position.anchorText,
   );
+});
+
+test("the same text stays at its saved height after reopening a scaled reader with reflowed content", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await page.goto("/?scenario=journey");
+  await page.addStyleTag({ content: "body { zoom: 0.8; }" });
+  await expectReader(page, guideA);
+  await scrollDown(page, 12);
+  const position = await rememberPosition(page, guideA);
+
+  await page.keyboard.press("Escape");
+  await expect(reader(page)).toHaveCount(0);
+  await page.addStyleTag({
+    content: '[data-guide-section-id="1"] { padding-top: 160px; }',
+  });
+  for (let reopen = 0; reopen < 3; reopen += 1) {
+    await page.getByRole("button", { name: "继续阅读" }).click();
+    await expectReader(page, guideA);
+    await page.clock.runFor(200);
+    await expectRestoredAnchor(page, position);
+    await page.keyboard.press("Escape");
+    await expect(reader(page)).toHaveCount(0);
+    await expect
+      .poll(async () => (await savedPosition(page, guideA))?.scrollTop ?? 0)
+      .toBeGreaterThan(position.scrollTop + 150);
+  }
+});
+
+test("a temporary Steam entrance scale cannot move the restored bookmark after the animation", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await page.goto("/?scenario=journey");
+  await page.addStyleTag({
+    content: ".grip-reader-content p { margin-block: 120px; }",
+  });
+  await expectReader(page, guideA);
+  await reader(page)
+    .locator('[data-guide-section-id="4"] p')
+    .nth(1)
+    .evaluate((paragraph) => {
+      const scroller = paragraph.closest('[aria-label="指南正文"]')!;
+      scroller.scrollTop +=
+        paragraph.getBoundingClientRect().top -
+        scroller.getBoundingClientRect().top -
+        90;
+    });
+  const position = await rememberPosition(page, guideA);
+  expect(position.anchorOffset).toBeGreaterThan(80);
+
+  await page.keyboard.press("Escape");
+  await expect(reader(page)).toHaveCount(0);
+  const entrance = await page.addStyleTag({
+    content: "#root { transform: scale(0.95); transform-origin: top left; }",
+  });
+  await page.getByRole("button", { name: "继续阅读" }).click();
+  await expectReader(page, guideA);
+  await page.clock.runFor(250);
+  await entrance.evaluate((style) => {
+    style.parentNode?.removeChild(style);
+  });
+  await expect
+    .poll(() => reader(page).evaluate((element) => element.scrollTop))
+    .toBe(position.scrollTop);
+  await expectRestoredAnchor(page, position);
 });
 
 test("a failed switch keeps the old guide and retries the selected card without duplicate loads", async ({

@@ -93,15 +93,17 @@ export class ReaderPositioning {
       const anchorReady =
         !position.anchorText ||
         anchors.candidates(position.anchorText, position.sectionId).length > 0;
-      const target = Math.min(
+      const clampedTarget = Math.min(
         position.scrollTop,
         Math.max(0, scroller.scrollHeight - scroller.clientHeight),
       );
+      const scrollTop = scroller.scrollTop;
       return readerRestoreCanSettle(
         allSections,
         position.anchorText !== null,
         anchorReady,
-        Math.abs(scroller.scrollTop - target) <= 1,
+        // A fractional scroll limit can fall between the integer estimate and the bookmark.
+        scrollTop >= clampedTarget - 1 && scrollTop <= position.scrollTop + 1,
       );
     };
     const apply = () => {
