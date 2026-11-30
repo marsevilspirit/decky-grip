@@ -1,10 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import type { GuideLibraryEntry } from "../../src/backend";
+import {
+  getGuideDownloadStatus,
+  getReaderPosition,
+  type GuideLibraryEntry,
+} from "../../src/backend";
 import { GuideReaderPage } from "../../src/components/GuideReaderPage";
 import { readerRouteIdentity } from "../../src/hotkey/reader-toggle";
 import { ReaderImageCacheControl } from "../../src/reader/image-cache-control";
 import { ReaderImageHydrator } from "../../src/reader/image-hydrator";
+import { GuideAiClient } from "../../src/reader/guide-ai";
 import { ReaderPerformanceTracker } from "../../src/reader/performance";
 import { ReaderSessionCache } from "../../src/reader/session-cache";
 import type { DownloadedGuide, ReaderPosition } from "../../src/reader/types";
@@ -158,6 +163,7 @@ const imageHydrator = new ReaderImageHydrator(async (url) => {
   };
 });
 const imageCacheControl = new ReaderImageCacheControl();
+const guideAi = new GuideAiClient(getGuideDownloadStatus, getReaderPosition);
 const performance = new ReaderPerformanceTracker();
 const loadGuideLibrary = async () =>
   entries.filter((entry) => guides.has(entry.guideId));
@@ -184,6 +190,7 @@ function Fixture() {
       new URLSearchParams(location.search).get("guideId") ?? identity.guideId,
   }));
   const [open, setOpen] = useState(true);
+  useEffect(() => (open ? guideAi.connect(window) : undefined), [open]);
   return (
     <div data-fixture-route={route.guideId}>
       {open ? (
@@ -193,6 +200,7 @@ function Fixture() {
             `/decky-grip/reader/${route.appId}/${route.guideId}`,
           )}
           cache={cache}
+          guideAi={guideAi}
           imageHydrator={imageHydrator}
           imageCacheControl={imageCacheControl}
           loadGuideLibrary={loadGuideLibrary}

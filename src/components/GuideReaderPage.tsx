@@ -22,6 +22,7 @@ import { createPortal } from "react-dom";
 
 import type { CacheClearResult, GuideLibraryEntry } from "../backend";
 import type { GuideDownloadTasks } from "../reader/download";
+import type { GuideAiClient } from "../reader/guide-ai";
 import { captureReaderPosition } from "../reader/anchor";
 import { ReaderCheckpoint } from "../reader/checkpoint";
 import {
@@ -51,6 +52,7 @@ import {
   useNativeScrollOnGamepadDirection,
 } from "../steam/native-navigation";
 import { BusyLabel } from "./BusyLabel";
+import { GuideAiAction } from "./GuideAiAction";
 import { GuideDocument } from "./GuideDocument";
 import { GuideImageViewer, type ReaderPreviewImage } from "./GuideImageViewer";
 import { GuideSwitcher } from "./GuideSwitcher";
@@ -95,6 +97,8 @@ export interface GuideReaderPageProps {
   identity: GuideIdentity | null;
   cache: ReaderSessionCache;
   downloads?: GuideDownloadTasks;
+  guideAi?: GuideAiClient;
+  downloadRevision?: number;
   imageHydrator: ReaderImageHydrator;
   imageCacheControl: ReaderImageCacheControl;
   loadGuideLibrary: (appId: string) => Promise<GuideLibraryEntry[]>;
@@ -116,6 +120,8 @@ export function GuideReaderPage({
   identity,
   cache,
   downloads,
+  guideAi,
+  downloadRevision = 0,
   imageHydrator,
   imageCacheControl,
   loadGuideLibrary,
@@ -211,6 +217,10 @@ export function GuideReaderPage({
   const nativeScroll = useNativeScrollOnGamepadDirection(scrollerRef, "auto");
   const tocRef = useRef<HTMLDivElement | null>(null);
   const guideSearchButtonRef = useRef<HTMLDivElement | null>(null);
+  const focusGuideSearchButton = useCallback(
+    () => focusWithoutScrolling(guideSearchButtonRef.current),
+    [],
+  );
   const guideSearchIndexRef = useRef<{
     guide: ReaderSessionSnapshot["guide"];
     index: GuideSearchIndex;
@@ -1830,6 +1840,19 @@ export function GuideReaderPage({
                     "更新"
                   )}
                 </DialogButton>
+                {guideAi &&
+                  currentSnapshot &&
+                  !offlineRemoved &&
+                  !downloadActive &&
+                  !refreshPending && (
+                    <GuideAiAction
+                      key={`${makeGuideKey(identity)}:${currentSnapshot.guide.fetchedAt}:${downloadRevision}`}
+                      client={guideAi}
+                      identity={identity}
+                      fetchedAt={currentSnapshot.guide.fetchedAt}
+                      onFocusRemoved={focusGuideSearchButton}
+                    />
+                  )}
                 {loaded.guide.sections
                   .slice(0, renderedSectionCount)
                   .map((section) => (

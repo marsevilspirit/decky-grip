@@ -6,7 +6,7 @@ import {
   toaster,
 } from "@decky/api";
 import { Router, showModal, staticClasses } from "@decky/ui";
-import { useLayoutEffect, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useSyncExternalStore } from "react";
 
 import {
   clearGuideCache,
@@ -44,6 +44,7 @@ import {
 import { resolveGuideForReaderOpen } from "./reader/recent-guide";
 import { ReaderImageCacheControl } from "./reader/image-cache-control";
 import { ReaderImageHydrator } from "./reader/image-hydrator";
+import { GuideAiClient } from "./reader/guide-ai";
 import {
   GuideDownloadTasks,
   type GuideImageDownloadProgress,
@@ -119,6 +120,7 @@ export default definePlugin(() => {
   };
   const imageCacheControl = new ReaderImageCacheControl();
   const imageHydrator = new ReaderImageHydrator(getGuideImage);
+  const guideAi = new GuideAiClient(getGuideDownloadStatus, getReaderPosition);
   let guideCacheMutationActive = false;
   let imageCacheMutationActive = false;
   let recentGuidesGeneration = 0;
@@ -679,6 +681,12 @@ export default definePlugin(() => {
     const path = useSyncExternalStore(subscribeMainPath, currentMainPath);
     const identity = readerRouteIdentity(path);
     const guideKey = identity ? makeGuideKey(identity) : null;
+    const downloadRevision = useSyncExternalStore(
+      status.subscribe,
+      () => status.getSnapshot().downloadRevision,
+    );
+    // Both Decky frontends install their v1 event bridge on the plugin window.
+    useEffect(() => guideAi.connect(window), []);
     useLayoutEffect(() => {
       mountedReaderKey = guideKey;
       if (readerMountCheck?.guideKey === guideKey) cancelReaderMountCheck();
@@ -691,6 +699,8 @@ export default definePlugin(() => {
         identity={identity}
         cache={readerCache}
         downloads={downloads}
+        guideAi={guideAi}
+        downloadRevision={downloadRevision}
         imageHydrator={imageHydrator}
         imageCacheControl={imageCacheControl}
         key={guideKey ?? "invalid-route"}
@@ -808,6 +818,7 @@ export default definePlugin(() => {
     icon: <BookmarkIcon />,
     onDismount() {
       mounted = false;
+      guideAi.disconnect();
       cancelReaderMountCheck();
       downloads.dispose();
       importModal?.Close();
