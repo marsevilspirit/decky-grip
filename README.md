@@ -313,6 +313,12 @@ See [implementation and acceptance notes](docs/heybox-import.md).
 GRIP leaves discovery to Steam's native guide list. The download action appears
 only while a specific native guide is open.
 
+With a compatible Decky AI plugin, the chapter directory shows **用 Decky AI 整理**
+for a fully offline guide. Select it once to start. The first time Decky AI
+organizes that version, it sends the guide's text and images to your selected
+model service. The directory shows that guide's progress and scene count.
+You can switch guides or close the reader while Decky AI finishes.
+
 Only explicit **下载到 GRIP**, **补全下载**, or **更新** actions fetch guide content.
 Opening Steam guides or the GRIP reader never starts a download; missing local
 guides prompt you to download from the Steam guide page first. Reading and image
