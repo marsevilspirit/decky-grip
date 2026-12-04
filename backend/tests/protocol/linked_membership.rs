@@ -299,3 +299,6 @@ fn forgetting_one_of_two_pending_claims_preserves_the_other_and_rejects_the_old_
 fn forgetting_only_a_bookmark_on_a_pending_guide_preserves_the_other_games_claim() {
     recover_pending_without_the_departing_game(false);
 }
+
+#[path = "local_edit_membership.rs"]
+mod local_edit_membership;
