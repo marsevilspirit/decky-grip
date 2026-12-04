@@ -396,11 +396,11 @@ staleness is always evaluated against the current time.
 ### Import an edited copy of a published Heybox guide
 
 On an installation with the optional publisher enabled, a Heybox guide already
-published as a v2 edition and linked to the current game can be updated with
+published as a v2 edition that authorizes the current game can be updated with
 the local `bin/grip-sidecar guide-import-local` command. It publishes an
 edited offline JSON document. The game keeps using the last published guide
-while you edit your copy. A successful change applies to every game that shares
-this guide, preserving each game's reading position. Decky AI can use the new
+while you edit your copy. A successful change includes games explicitly linked
+to that edition and preserves their reading positions. Decky AI can use the new
 route after the player explicitly prepares the new edition.
 
 From a local shell, set `positions` to the absolute path of GRIP's
