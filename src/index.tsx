@@ -18,6 +18,7 @@ import {
   getPositions,
   getReaderCacheStats,
   getReaderPosition,
+  linkOfflineGuide,
   repairPositionStores,
   removeOfflineGuide,
   setImageCacheLimit,
@@ -619,6 +620,38 @@ export default definePlugin(() => {
       <ImportGuideModal
         games={games}
         downloads={downloads}
+        offlineLink={{
+          check: async (identity) => {
+            const [status, position] = await Promise.all([
+              getGuideDownloadStatus(identity.guideId),
+              getReaderPosition(makeGuideKey(identity)),
+            ]);
+            const linked = position !== null;
+            if (status.state === "complete") return { linked };
+            if (status.state === "missing" && status.reimportPublicationId) {
+              return {
+                linked,
+                reimportPublicationId: status.reimportPublicationId,
+              };
+            }
+            return null;
+          },
+          link: async (identity, reimportId) => {
+            const linked =
+              reimportId === undefined
+                ? await linkOfflineGuide(identity.guideId, identity.appId)
+                : await linkOfflineGuide(
+                    identity.guideId,
+                    identity.appId,
+                    reimportId,
+                  );
+            if (!linked) {
+              throw new Error("此离线攻略无法关联到所选游戏");
+            }
+            if (!reimportId) status.rememberGuide(identity);
+            status.refreshGuideLibrary();
+          },
+        }}
         initialDraft={importDraft}
         onDraftChange={(draft) => {
           importDraft = draft;

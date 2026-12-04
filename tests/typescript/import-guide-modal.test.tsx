@@ -140,6 +140,107 @@ async function share(
   });
 }
 
+it("links an installed copy to the selected game only on click, then opens it without importing", async () => {
+  const save = vi.fn(async () => {});
+  const link = vi
+    .fn(async () => {})
+    .mockRejectedValueOnce(new Error("本地版本已变化"));
+  const check = vi.fn(async ({ appId }) => ({ linked: appId !== "2" }));
+  const open = vi.fn(async () => {});
+  const guideId = "heybox-249c72219fed";
+  await act(async () =>
+    root.render(
+      <ImportGuideModal
+        games={[
+          { data: "1", label: "已关联游戏" },
+          { data: "2", label: "新游戏" },
+        ]}
+        downloads={new GuideDownloadTasks(save)}
+        offlineLink={{ check, link }}
+        onOpen={open}
+      />,
+    ),
+  );
+  await share();
+  expect(button("关联已有离线版")).toBeUndefined();
+  await act(async () => {
+    const select = host.querySelector("select")!;
+    select.value = "2";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const target = { appId: "2", guideId };
+  expect(check).toHaveBeenLastCalledWith(target);
+  expect(link).not.toHaveBeenCalled();
+  expect(button("立即阅读")).toBeUndefined();
+  await act(async () => button("关联已有离线版").click());
+  expect(link).toHaveBeenCalledExactlyOnceWith(target, undefined);
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe(
+    "本地版本已变化",
+  );
+  expect(button("立即阅读")).toBeUndefined();
+  await act(async () => button("关联已有离线版").click());
+  expect(link).toHaveBeenCalledTimes(2);
+  expect(open).not.toHaveBeenCalled();
+  await act(async () => button("立即阅读").click());
+  expect(open).toHaveBeenCalledExactlyOnceWith(target);
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("requires consent for a withdrawn edition and a separate successful download before reading", async () => {
+  const guideId = "heybox-249c72219fed";
+  const game = { data: "2", label: "本游戏" };
+  const target = { appId: game.data, guideId };
+  const reimportPublicationId = "a".repeat(32);
+  let linked = false;
+  let ready = false;
+  const save = vi.fn(async () => {});
+  const downloads = new GuideDownloadTasks(save);
+  await downloads.start(target); // The previous completed task predates withdrawal.
+  save
+    .mockClear()
+    .mockRejectedValueOnce(Error("获取失败"))
+    .mockImplementation(async () => {
+      ready = true;
+    });
+  const link = vi.fn(async () => {
+    linked = true;
+  });
+  await act(async () =>
+    root.render(
+      <ImportGuideModal
+        games={[game]}
+        downloads={downloads}
+        onOpen={async () => {}}
+        initialDraft={{
+          game,
+          text: "https://www.xiaoheihe.cn/app/bbs/link/249c72219fed",
+          identity: target,
+        }}
+        offlineLink={{
+          check: async () =>
+            ready ? { linked } : { linked, reimportPublicationId },
+          link,
+        }}
+      />,
+    ),
+  );
+  expect(button("立即阅读")).toBeUndefined();
+  expect(host.textContent).not.toContain("已完整保存");
+  expect(button("保存完整图文").classList.contains("Disabled")).toBe(true);
+  await act(async () => button("关联本游戏以重新下载").click());
+  expect(link).toHaveBeenCalledExactlyOnceWith(target, reimportPublicationId);
+  expect(save).not.toHaveBeenCalled();
+  expect(button("立即阅读")).toBeUndefined();
+  await act(async () => button("保存完整图文").click());
+  expect(host.textContent).toContain("获取失败");
+  expect(host.textContent).toContain("已关联到本游戏");
+  expect(button("立即阅读")).toBeUndefined();
+  await act(async () => button("重试导入").click());
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(link).toHaveBeenCalledOnce();
+  expect(button("立即阅读")).toBeTruthy();
+});
+
 it("confirms the game, shows immediate rendering feedback, and waits for the offline job before success", async () => {
   let finish!: () => void;
   const save = vi.fn(

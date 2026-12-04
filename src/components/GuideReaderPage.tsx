@@ -762,6 +762,7 @@ export function GuideReaderPage({
       imageCacheControl,
       setViewportState,
       () => positioning?.layoutChanged(),
+      loaded.guide,
     );
     positioning = new ReaderPositioning(viewport, checkpoint, (reason) => {
       if (identity) performance.failIdentity(identity, reason);

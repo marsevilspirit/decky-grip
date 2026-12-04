@@ -35,6 +35,8 @@ const steam = vi.hoisted(() => ({
   backend: {
     get_positions: vi.fn(),
     get_guide_library: vi.fn(),
+    get_guide_download_status: vi.fn(),
+    link_offline_guide: vi.fn(),
     get_cached_guide: vi.fn(),
     get_guide: vi.fn(),
     get_guide_image: vi.fn(),
@@ -863,6 +865,52 @@ describe("plugin download completion notification", () => {
     expect(notification().title).toBe("GRIP：下载未完成");
     expect(notification().onClick).toBeUndefined();
     expect(steam.navigate).not.toHaveBeenCalled();
+  });
+
+  it("offers a confirmed offline association for the selected game without a capture or download", async () => {
+    const target = { appId: "456", guideId: "heybox-249c72219fed" };
+    steam.runningAppId = target.appId;
+    steam.backend.get_guide_download_status.mockResolvedValue({
+      state: "complete",
+      completed: 1,
+      total: 1,
+    });
+    steam.backend.get_reader_position.mockResolvedValue(null);
+    await (plugin.content as ReactElement<GripPanelProps>).props.openImport!();
+    const { offlineLink } = steam.showModal.mock.calls[0][0].props;
+    expect(await offlineLink!.check(target)).toEqual({ linked: false });
+    expect(steam.backend.get_reader_position).toHaveBeenCalledWith(
+      "456:heybox-249c72219fed",
+    );
+    expect(steam.backend.link_offline_guide).not.toHaveBeenCalled();
+    steam.backend.link_offline_guide
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+    await expect(offlineLink!.link(target)).rejects.toThrow("无法关联");
+    await offlineLink!.link(target);
+    expect(steam.backend.link_offline_guide).toHaveBeenLastCalledWith(
+      target.guideId,
+      target.appId,
+    );
+    const pending = "a".repeat(32);
+    steam.backend.get_guide_download_status.mockResolvedValue({
+      state: "missing",
+      completed: 0,
+      total: 0,
+      reimportPublicationId: pending,
+    });
+    expect(await offlineLink!.check(target)).toEqual({
+      linked: false,
+      reimportPublicationId: pending,
+    });
+    steam.backend.link_offline_guide.mockResolvedValueOnce(true);
+    await offlineLink!.link(target, pending);
+    expect(steam.backend.link_offline_guide).toHaveBeenLastCalledWith(
+      target.guideId,
+      target.appId,
+      pending,
+    );
+    expectNoDownload();
   });
 
   it("can reopen import with its draft after notification navigation closes the native modal without a close callback", async () => {

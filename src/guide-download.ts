@@ -7,6 +7,7 @@ import {
   downloadGuideImage,
   prepareGuide,
   prepareImportedGuide,
+  refreshGuideImage,
 } from "./backend";
 import { renderInSteamBrowser } from "./steam/import-browser";
 import {
@@ -37,7 +38,9 @@ export function downloadGuide(
               cancelHeyboxCapture,
             );
             signal?.throwIfAborted();
-            return prepareImportedGuide(rendered);
+            return forceRefresh
+              ? prepareImportedGuide(rendered, true)
+              : prepareImportedGuide(rendered);
           }
         : prepareGuide,
       commitGuide: imported
@@ -45,7 +48,10 @@ export function downloadGuide(
             commitImportedGuide(guideId, token, identity.appId)
         : commitGuide,
       discardGuide,
-      downloadGuideImage,
+      downloadGuideImage: (url, candidate) =>
+        candidate.refreshImages
+          ? refreshGuideImage(identity.guideId, candidate.token, url)
+          : downloadGuideImage(url),
     },
     onProgress,
     signal,

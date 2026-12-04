@@ -11,6 +11,9 @@ import decky
 from rust_sidecar import RustSidecar, RustSidecarError
 
 
+_OMITTED = object()
+
+
 class _ExecutorUnavailable(RuntimeError):
     """Raised only when work cannot be submitted to an executor."""
 
@@ -295,11 +298,16 @@ class Plugin:
             wait_on_cancel=True,
         )
 
-    async def prepare_imported_guide(self, guide: dict):
+    async def prepare_imported_guide(self, guide: dict, force_refresh: bool = False):
+        if not isinstance(force_refresh, bool):
+            raise ValueError("force_refresh must be a boolean")
+        params = {"guide": guide}
+        if force_refresh:
+            params["force_refresh"] = True
         return await self._run_executor_io(
             self._sidecar.request,
             "guides.prepare_import",
-            {"guide": guide},
+            params,
             timeout=RustSidecar.LONG_RESPONSE_TIMEOUT_SECONDS,
         )
 
@@ -326,6 +334,12 @@ class Plugin:
             "guides.discard", {"guide_id": guide_id, "token": token}
         )
 
+    async def link_offline_guide(self, guide_id: str, app_id: str, reimport_publication_id=_OMITTED):
+        params = {"guide_id": guide_id, "app_id": app_id}
+        if reimport_publication_id is not _OMITTED:
+            params["reimport_publication_id"] = reimport_publication_id
+        return await self._run_destructive_guide_io("guides.link_offline", params)
+
     async def get_guide_library(self, app_id: Optional[str]):
         return await self._run_executor_io(
             self._sidecar.request,
@@ -342,7 +356,18 @@ class Plugin:
             timeout=RustSidecar.LONG_RESPONSE_TIMEOUT_SECONDS,
         )
 
-    async def get_guide_image(self, url: str, allow_download: bool = True):
+    async def get_guide_image(
+        self, url: str, allow_download: bool = True,
+        guide_id: Optional[str] = None, publication_id: Optional[str] = None,
+    ):
+        if guide_id is not None or publication_id is not None:
+            if not guide_id or not publication_id:
+                raise ValueError("guide_id and publication_id must both be supplied")
+            return await self._run_executor_io(
+                self._sidecar.request, "guides.get_published_image",
+                {"url": url, "guide_id": guide_id, "publication_id": publication_id},
+                timeout=RustSidecar.LONG_RESPONSE_TIMEOUT_SECONDS,
+            )
         return await self._run_executor_io(
             self._sidecar.request,
             "images.get",
@@ -351,11 +376,19 @@ class Plugin:
         )
 
     async def download_guide_image(self, url: str):
+        return await self._save_guide_image("images.download", {"url": url})
+
+    async def refresh_guide_image(self, guide_id: str, token: str, url: str):
+        return await self._save_guide_image(
+            "guides.refresh_image", {"guide_id": guide_id, "token": token, "url": url},
+        )
+
+    async def _save_guide_image(self, method: str, params: dict):
         try:
             saved = await self._run_executor_io(
                 self._sidecar.request,
-                "images.download",
-                {"url": url},
+                method,
+                params,
                 timeout=RustSidecar.LONG_RESPONSE_TIMEOUT_SECONDS,
             )
             return {"saved": True} if saved else {"saved": False, "kind": "download", "error": "图片未保存"}

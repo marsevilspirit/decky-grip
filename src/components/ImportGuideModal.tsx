@@ -29,9 +29,15 @@ export interface ImportGuideDraft {
   identity: GuideIdentity | null;
 }
 
+interface OfflineLinkState {
+  linked: boolean;
+  reimportPublicationId?: string;
+}
+
 export function ImportGuideModal({
   games,
   downloads,
+  offlineLink,
   initialDraft,
   onDraftChange,
   onOpen,
@@ -39,6 +45,13 @@ export function ImportGuideModal({
 }: {
   games: ImportGame[];
   downloads: GuideDownloadTasks;
+  offlineLink?: {
+    check: (identity: GuideIdentity) => Promise<OfflineLinkState | null>;
+    link: (
+      identity: GuideIdentity,
+      reimportPublicationId?: string,
+    ) => Promise<void>;
+  };
   initialDraft?: ImportGuideDraft;
   onDraftChange?: (draft: ImportGuideDraft) => void;
   onOpen: (identity: GuideIdentity) => Promise<void>;
@@ -72,6 +85,44 @@ export function ImportGuideModal({
   );
   const busy = task?.phase === "downloading" || task?.phase === "canceling";
   const locked = busy || opening;
+  const [offline, setOffline] = useState<
+    (OfflineLinkState & { guide: GuideIdentity }) | null
+  >(null);
+  let localGuideId: string | undefined;
+  try {
+    localGuideId = parseHeyboxUrl(text).guideId;
+  } catch {
+    // An incomplete share link is normal while typing.
+  }
+  useEffect(() => {
+    let current = true;
+    setOffline(null);
+    if (appId && localGuideId && offlineLink) {
+      const selected = { appId, guideId: localGuideId };
+      void offlineLink
+        .check(selected)
+        .then((available) => {
+          if (current && available)
+            setOffline({ guide: selected, ...available });
+        })
+        .catch(() => {});
+    }
+    return () => {
+      current = false;
+    };
+  }, [appId, localGuideId, offlineLink, task?.phase]);
+  const selectedOffline =
+    offline?.guide.appId === appId && offline.guide.guideId === localGuideId
+      ? offline
+      : null;
+  const needsRecoveryLink =
+    !!selectedOffline?.reimportPublicationId && !selectedOffline.linked;
+  const readTarget =
+    selectedOffline?.linked && !selectedOffline.reimportPublicationId
+      ? selectedOffline.guide
+      : !offlineLink && task?.phase === "complete"
+        ? identity
+        : null;
   const progress = task?.progress;
   const updateDraft = (change: Partial<ImportGuideDraft>) => {
     const next = { ...draftRef.current, ...change };
@@ -86,7 +137,8 @@ export function ImportGuideModal({
     updateDraft({ text: link, identity: null });
   };
   const start = () => {
-    if (starting.current || openingRef.current || busy) return;
+    if (starting.current || openingRef.current || busy || needsRecoveryLink)
+      return;
     try {
       const parsed = parseHeyboxUrl(text);
       const next = { appId, guideId: parsed.guideId };
@@ -107,14 +159,13 @@ export function ImportGuideModal({
       setError(cause instanceof Error ? cause.message : String(cause));
     }
   };
-  const open = async () => {
-    if (!identity || openingRef.current) return;
+  const runModalAction = async (action: () => Promise<void>) => {
+    if (openingRef.current) return;
     openingRef.current = true;
     setOpening(true);
     setError(null);
     try {
-      await onOpen(identity);
-      if (mounted.current) closeModal?.();
+      await action();
     } catch (cause) {
       if (mounted.current)
         setError(cause instanceof Error ? cause.message : String(cause));
@@ -122,6 +173,33 @@ export function ImportGuideModal({
       openingRef.current = false;
       if (mounted.current) setOpening(false);
     }
+  };
+  const link = () => {
+    if (
+      !offlineLink ||
+      !selectedOffline ||
+      selectedOffline.linked ||
+      starting.current ||
+      busy
+    )
+      return;
+    void runModalAction(async () => {
+      await offlineLink.link(
+        selectedOffline.guide,
+        selectedOffline.reimportPublicationId,
+      );
+      if (mounted.current) {
+        updateDraft({ identity: null });
+        setOffline({ ...selectedOffline, linked: true });
+      }
+    });
+  };
+  const open = () => {
+    if (!readTarget) return;
+    void runModalAction(async () => {
+      await onOpen(readTarget);
+      if (mounted.current) closeModal?.();
+    });
   };
   return (
     <ModalRoot closeModal={closeModal} onCancel={closeModal}>
@@ -178,7 +256,13 @@ export function ImportGuideModal({
                         : `正在下载图片 ${progress.completed}/${progress.total}`}
               </BusyLabel>
             )}
-            {task?.phase === "complete" &&
+            {selectedOffline?.linked && !busy && `已关联到${game?.label}。`}
+            {selectedOffline?.linked &&
+              selectedOffline.reimportPublicationId &&
+              !busy &&
+              "请保存完整图文以重新下载。"}
+            {readTarget &&
+              task?.phase === "complete" &&
               "正文和图片已完整保存。在游戏内按 Y 即可切换到这篇攻略。"}
             {task?.phase === "canceled" && "已取消，原有离线版本保留。"}
           </div>
@@ -198,7 +282,10 @@ export function ImportGuideModal({
         )}
       </DialogBody>
       <DialogFooter>
-        <Button disabled={locked || !appId || !text.trim()} onClick={start}>
+        <Button
+          disabled={locked || !appId || !text.trim() || needsRecoveryLink}
+          onClick={start}
+        >
           {task?.phase === "failed" ? "重试导入" : "保存完整图文"}
         </Button>
         {busy && (
@@ -209,12 +296,19 @@ export function ImportGuideModal({
             取消导入
           </Button>
         )}
-        {task?.phase === "complete" && identity && (
-          <Button
-            disabled={opening}
-            aria-busy={opening}
-            onClick={() => void open()}
-          >
+        {selectedOffline && !selectedOffline.linked && (
+          <Button disabled={locked} aria-busy={opening} onClick={link}>
+            {opening ? (
+              <BusyLabel>正在关联…</BusyLabel>
+            ) : selectedOffline.reimportPublicationId ? (
+              "关联本游戏以重新下载"
+            ) : (
+              "关联已有离线版"
+            )}
+          </Button>
+        )}
+        {readTarget && (
+          <Button disabled={opening} aria-busy={opening} onClick={open}>
             {opening ? <BusyLabel>正在打开…</BusyLabel> : "立即阅读"}
           </Button>
         )}

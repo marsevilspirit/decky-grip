@@ -13,6 +13,8 @@ export interface CachedGuideImage {
 export type GuideImageFetcher = (
   url: string,
   allowDownload: boolean,
+  guideId?: string,
+  publicationId?: string,
 ) => Promise<CachedGuideImage | null>;
 
 interface HydratableImage {
@@ -24,7 +26,17 @@ interface HydratableImage {
   removeAttribute(name: string): void;
 }
 
+type ImageSource = Pick<DownloadedGuide, "guideId" | "publicationId">;
+
+function imageKey(url: string, source?: ImageSource): string {
+  return source?.publicationId
+    ? `${source.guideId}:${source.publicationId}:${url}`
+    : url;
+}
+
 interface PendingImageUrl {
+  key: string;
+  source?: ImageSource;
   generation: number;
   images: Set<HydratableImage>;
   url: string;
@@ -152,7 +164,7 @@ function nearbyImageUrls(
 
 /**
  * Resolves only caller-selected inert image nodes through the backend cache.
- * Requests and Blob URLs are shared per canonical URL, while a frontend LRU
+ * Requests and Blob URLs are shared per publication and canonical URL, while a frontend LRU
  * bounds CEF-resident blobs independently of the backend disk/memory quotas.
  */
 export class ReaderImageHydrator {
@@ -168,6 +180,7 @@ export class ReaderImageHydrator {
   private active = 0;
   private blobBytes = 0;
   private generation = 0;
+  private documentSource?: ImageSource;
   private pinGeneration = 0;
   private pinningActive = false;
   private preloadToken: object | null = null;
@@ -195,6 +208,24 @@ export class ReaderImageHydrator {
     }
   }
 
+  beginDocument(source?: ImageSource): void {
+    this.releaseImages();
+    this.documentSource = source?.publicationId
+      ? { guideId: source.guideId, publicationId: source.publicationId }
+      : undefined;
+  }
+
+  private keyFor(image: HydratableImage): string | undefined {
+    const url = image.dataset.gripImageUrl;
+    return url ? imageKey(url, this.documentSource) : undefined;
+  }
+
+  private fetchLocal(url: string, source?: ImageSource) {
+    return source?.publicationId
+      ? this.fetchImage(url, false, source.guideId, source.publicationId)
+      : this.fetchImage(url, false);
+  }
+
   cancelPreload(): void {
     this.preloadToken = null;
   }
@@ -212,15 +243,16 @@ export class ReaderImageHydrator {
     const operation = this.preloadOperation.then(async () => {
       if (!current() || this.active > 0) return;
       const warmed = new Set<string>();
-      for (const url of nearbyImageUrls(guide, position)) {
+      for (const sourceUrl of nearbyImageUrls(guide, position)) {
+        const key = imageKey(sourceUrl, guide);
         if (!current()) return;
-        if (this.blobs.has(url)) {
-          warmed.add(url);
+        if (this.blobs.has(key)) {
+          warmed.add(key);
           continue;
         }
         this.active += 1;
         try {
-          const result = await this.fetchImage(url, false);
+          const result = await this.fetchLocal(sourceUrl, guide);
           if (!current()) return;
           if (!result) continue;
           const bytes = residentImageBytes(result);
@@ -233,17 +265,17 @@ export class ReaderImageHydrator {
             width: result.width,
             height: result.height,
           };
-          this.blobs.set(url, blob);
+          this.blobs.set(key, blob);
           this.blobBytes += bytes;
-          warmed.add(url);
+          warmed.add(key);
           const image = new Image();
           image.src = blob.objectUrl;
           try {
             await image.decode();
           } catch {
-            if (this.blobs.get(url) === blob) {
-              this.blobs.delete(url);
-              this.evictBlob(url, blob);
+            if (this.blobs.get(key) === blob) {
+              this.blobs.delete(key);
+              this.evictBlob(key, blob);
             }
           } finally {
             image.removeAttribute("src");
@@ -266,34 +298,34 @@ export class ReaderImageHydrator {
     this.pinningActive = true;
     const nextPinnedUrls = new Set<string>();
     for (const image of images) {
-      const url = image.dataset.gripImageUrl;
-      if (url && image.isConnected) {
-        nextPinnedUrls.add(url);
+      const key = this.keyFor(image);
+      if (key && image.isConnected) {
+        nextPinnedUrls.add(key);
       }
     }
     const changed =
       nextPinnedUrls.size !== this.pinnedUrls.size ||
-      [...nextPinnedUrls].some((url) => !this.pinnedUrls.has(url));
+      [...nextPinnedUrls].some((key) => !this.pinnedUrls.has(key));
     if (changed) {
       this.pinGeneration += 1;
       this.pinnedUrls.clear();
-      for (const url of nextPinnedUrls) {
-        this.pinnedUrls.add(url);
+      for (const key of nextPinnedUrls) {
+        this.pinnedUrls.add(key);
       }
     }
     this.nearbyUrls.clear();
     for (const image of nearbyImages ?? []) {
-      if (image.isConnected && image.dataset.gripImageUrl)
-        this.nearbyUrls.add(image.dataset.gripImageUrl);
+      const key = this.keyFor(image);
+      if (image.isConnected && key) this.nearbyUrls.add(key);
     }
-    for (const url of this.pinnedUrls) this.nearbyUrls.add(url);
+    for (const key of this.pinnedUrls) this.nearbyUrls.add(key);
     if (this.priorityUrl && !this.pinnedUrls.has(this.priorityUrl))
       this.priorityUrl = null;
     this.pruneUnpinnedQueue();
     this.queue.sort(
       (left, right) =>
-        Number(this.pinnedUrls.has(right.url)) -
-        Number(this.pinnedUrls.has(left.url)),
+        Number(this.pinnedUrls.has(right.key)) -
+        Number(this.pinnedUrls.has(left.key)),
     );
   }
 
@@ -308,10 +340,11 @@ export class ReaderImageHydrator {
       if (image.dataset.gripImageState === "unavailable") {
         continue;
       }
-      const blob = this.blobs.get(url);
+      const key = imageKey(url, this.documentSource);
+      const blob = this.blobs.get(key);
       if (blob) {
-        this.touchBlob(url, blob);
-        this.assignBlob(image, url, blob);
+        this.touchBlob(key, blob);
+        this.assignBlob(image, key, blob);
         continue;
       }
       if (this.capacityDeferredAt.get(image) === this.pinGeneration) {
@@ -319,24 +352,24 @@ export class ReaderImageHydrator {
       }
       if (residentOnly) continue;
 
-      const pending = this.pendingByUrl.get(url);
+      const pending = this.pendingByUrl.get(key);
       if (pending) {
         pending.images.add(image);
-        this.imageUrls.set(image, url);
+        this.imageUrls.set(image, key);
         image.dataset.gripImageState = "queued";
         continue;
       }
 
       if (
         this.pendingByUrl.size >= this.maxPendingUrls &&
-        this.pinnedUrls.has(url)
+        this.pinnedUrls.has(key)
       ) {
         const index = this.queue.findIndex(
-          (task) => !this.pinnedUrls.has(task.url),
+          (task) => !this.pinnedUrls.has(task.key),
         );
         if (index >= 0) {
           const [displaced] = this.queue.splice(index, 1);
-          this.pendingByUrl.delete(displaced.url);
+          this.pendingByUrl.delete(displaced.key);
           this.markDeferred(displaced);
         }
       }
@@ -349,14 +382,16 @@ export class ReaderImageHydrator {
       const task: PendingImageUrl = {
         generation: this.generation,
         images: new Set([image]),
+        key,
         url,
+        source: this.documentSource,
       };
-      this.pendingByUrl.set(url, task);
-      this.imageUrls.set(image, url);
+      this.pendingByUrl.set(key, task);
+      this.imageUrls.set(image, key);
       image.dataset.gripImageState = "queued";
-      if (this.pinnedUrls.has(url)) {
+      if (this.pinnedUrls.has(key)) {
         const firstPreload = this.queue.findIndex(
-          (pending) => !this.pinnedUrls.has(pending.url),
+          (pending) => !this.pinnedUrls.has(pending.key),
         );
         this.queue.splice(
           firstPreload < 0 ? this.queue.length : firstPreload,
@@ -369,20 +404,20 @@ export class ReaderImageHydrator {
   }
 
   retryImage(image: HydratableImage): void {
-    const url = image.dataset.gripImageUrl;
+    const key = this.keyFor(image);
     if (
-      !url ||
+      !key ||
       !image.isConnected ||
       (image.dataset.gripImageState !== "unavailable" &&
         image.dataset.gripImageState !== "capacity")
     )
       return;
-    if (image.dataset.gripImageState === "capacity") this.priorityUrl = url;
-    const blob = this.blobs.get(url);
+    if (image.dataset.gripImageState === "capacity") this.priorityUrl = key;
+    const blob = this.blobs.get(key);
     const images = new Set([image, ...(blob?.images ?? [])]);
     if (blob) {
-      this.blobs.delete(url);
-      this.evictBlob(url, blob);
+      this.blobs.delete(key);
+      this.evictBlob(key, blob);
     }
     for (const candidate of images) {
       candidate.removeAttribute("src");
@@ -430,8 +465,8 @@ export class ReaderImageHydrator {
       this.active += 1;
       void this.load(task).finally(() => {
         this.active -= 1;
-        if (this.pendingByUrl.get(task.url) === task) {
-          this.pendingByUrl.delete(task.url);
+        if (this.pendingByUrl.get(task.key) === task) {
+          this.pendingByUrl.delete(task.key);
         }
         this.refillPendingOverflow();
         this.pump();
@@ -444,7 +479,7 @@ export class ReaderImageHydrator {
       image.dataset.gripImageState = "loading";
     }
     try {
-      const result = await this.fetchImage(task.url, false);
+      const result = await this.fetchLocal(task.url, task.source);
       if (task.generation !== this.generation) {
         return;
       }
@@ -452,7 +487,7 @@ export class ReaderImageHydrator {
         this.markUnavailable(task);
         return;
       }
-      if (this.pinningActive && !this.nearbyUrls.has(task.url)) {
+      if (this.pinningActive && !this.nearbyUrls.has(task.key)) {
         this.markDeferred(task);
         return;
       }
@@ -472,7 +507,7 @@ export class ReaderImageHydrator {
       if (
         !this.evictToFit(
           bytes,
-          task.url === this.priorityUrl ? new Set([task.url]) : this.pinnedUrls,
+          task.key === this.priorityUrl ? new Set([task.key]) : this.pinnedUrls,
         )
       ) {
         this.markCapacityDeferred(task);
@@ -490,10 +525,10 @@ export class ReaderImageHydrator {
         width: result.width,
         height: result.height,
       };
-      this.blobs.set(task.url, blob);
+      this.blobs.set(task.key, blob);
       this.blobBytes += bytes;
       for (const image of connected) {
-        this.assignBlob(image, task.url, blob);
+        this.assignBlob(image, task.key, blob);
       }
     } catch (error: unknown) {
       console.warn("[GRIP] Could not hydrate a cached guide image", error);
@@ -525,7 +560,7 @@ export class ReaderImageHydrator {
 
   private markUnavailable(task: PendingImageUrl): void {
     for (const image of task.images) {
-      if (image.isConnected && this.imageUrls.get(image) === task.url) {
+      if (image.isConnected && this.imageUrls.get(image) === task.key) {
         image.dataset.gripImageState = "unavailable";
         this.capacityDeferredAt.delete(image);
       }
@@ -534,8 +569,8 @@ export class ReaderImageHydrator {
 
   private markCapacityDeferred(task: PendingImageUrl): void {
     for (const image of task.images) {
-      if (image.isConnected && this.imageUrls.get(image) === task.url) {
-        image.dataset.gripImageState = this.pinnedUrls.has(task.url)
+      if (image.isConnected && this.imageUrls.get(image) === task.key) {
+        image.dataset.gripImageState = this.pinnedUrls.has(task.key)
           ? "capacity"
           : "deferred";
         this.capacityDeferredAt.set(image, this.pinGeneration);
@@ -546,7 +581,7 @@ export class ReaderImageHydrator {
 
   private markDeferred(task: PendingImageUrl): void {
     for (const image of task.images) {
-      if (image.isConnected && this.imageUrls.get(image) === task.url) {
+      if (image.isConnected && this.imageUrls.get(image) === task.key) {
         image.dataset.gripImageState = "deferred";
         this.capacityDeferredAt.delete(image);
         this.imageUrls.delete(image);
@@ -582,17 +617,17 @@ export class ReaderImageHydrator {
   private pruneUnpinnedQueue(): void {
     for (let index = this.queue.length - 1; index >= 0; index -= 1) {
       const task = this.queue[index];
-      if (this.nearbyUrls.has(task.url)) {
+      if (this.nearbyUrls.has(task.key)) {
         continue;
       }
       this.queue.splice(index, 1);
-      if (this.pendingByUrl.get(task.url) === task) {
-        this.pendingByUrl.delete(task.url);
+      if (this.pendingByUrl.get(task.key) === task) {
+        this.pendingByUrl.delete(task.key);
       }
       this.markDeferred(task);
     }
     for (const image of this.pendingOverflow) {
-      const url = image.dataset.gripImageUrl;
+      const url = this.keyFor(image);
       if (!image.isConnected || !url || !this.nearbyUrls.has(url)) {
         this.pendingOverflow.delete(image);
       }
@@ -610,11 +645,11 @@ export class ReaderImageHydrator {
     const candidates: HydratableImage[] = [];
     for (const image of [...this.pendingOverflow].sort(
       (left, right) =>
-        Number(this.pinnedUrls.has(right.dataset.gripImageUrl ?? "")) -
-        Number(this.pinnedUrls.has(left.dataset.gripImageUrl ?? "")),
+        Number(this.pinnedUrls.has(this.keyFor(right) ?? "")) -
+        Number(this.pinnedUrls.has(this.keyFor(left) ?? "")),
     )) {
       this.pendingOverflow.delete(image);
-      const url = image.dataset.gripImageUrl;
+      const url = this.keyFor(image);
       if (
         image.isConnected &&
         url &&

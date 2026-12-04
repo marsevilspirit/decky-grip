@@ -55,38 +55,14 @@ Keep these invariants when moving code:
 
 ### Optional Heybox publication record
 
-A sidecar started with `GRIP_GUIDE_SOURCES_V1=1` enrolls each successfully staged
-Heybox import in `guide-sources-v1/<guideId>.json` under the settings directory.
-The default installation creates no records. First enrollment writes `pending`.
-Each stage captures the current `publicationId`. A delayed commit must still
-match it, including after another sidecar publishes, removes or clears the guide.
-The user can retry by preparing the guide again.
+The optional publisher is enabled with `GRIP_GUIDE_SOURCES_V1=1`. Upgrade every writer and consumer of the same local settings directory before enrolling guides. Without enrollment, the existing download and reading paths continue to use the ordinary cache.
 
-Both states contain `version: 1`, `guideId`, and a fresh 32-character lowercase
-hex `publicationId`. A commit checks the offline images and manifest size, then writes a new
-`pending` immediately before installing the body. Failure of these checks
-preserves the previous publication. Only after the game association is
-saved does it publish `ready` with the initiating `appId`, the sorted list
-of currently associated games `appIds`, `bodySha256` and `images` (offline
-image filename to SHA-256). The hashes cover the exact installed JSON bytes,
-including its final newline, and the bytes validated for each pinned image.
-The record fits in 64 KiB and uses an fsynced temporary file and atomic rename.
-A final directory-sync failure attempts to revoke the visible result. Failure
-of the revocation as well leaves the on-disk outcome uncertain.
-
-Each RPC commit accepts its matching prepare token. A generic commit of an enrolled guide, removal, guide or image cache clear, or repair that resets
-damaged associations revokes enrolled records before changing the cache.
-Disabling enrollment retains this protection. Current game membership and the
-actual inputs used for indexing still require consumer checks. Each successful commit signs a new publication, even for the same article.
-The cached JSON includes the capture timestamp.
-
-`reader_positions.forget` takes one `guide_key` and returns `removed`. It
-removes that game from the receipt before deleting its reading-position entry.
-Remaining games keep their publication and progress. Removing the last game
-leaves a fresh `pending`. Saving a reading position alone cannot add a game
-back to a ready receipt. Staged writers compare the full bounded receipt, so
-a concurrent revocation also requires a new prepare. An older sidecar, direct filesystem writes and
-startup quota maintenance and failed cache-read cleanup do not all participate in this protocol.
+- An import captures the current publication or a private first-import epoch. Staging alone leaves the old offline guide available. Canceling, losing a required image, or exiting before commit leaves the public receipt and its inputs unchanged. Removal, cache clearing, or another publication invalidates a late writer.
+- With enrollment enabled, updating a downloaded Heybox guide in its reader requests fresh bytes for each required URL, including URLs already pinned in the ordinary cache. The first download creates the initiating game's reading entry. An ordinary import of an existing legacy guide can reuse its validated pinned images when switching to an edition. Fresh downloads belong to this prepare token. Partial image sets cannot commit. Live and temporary images have bounded disk budgets; retaining the old edition while installing its replacement can require free space for both.
+- An edition has immutable `guide-editions-v2/<guideId>/<publicationId>/body.json` and `images/offline-<urlSha256>.<ext>`. After validating inputs and current game membership, the writer atomically replaces its small `guide-sources-v1/<guideId>.json` receipt. It contains the exact body and image SHA-256 values, current authorized games, a fresh 128-bit publication ID, and format version 2. The publication ID changes even when a previous route and its images return. A directory-sync error after pointer rename leaves the on-disk outcome uncertain. Consumers should re-read the pointer, and recovery retains the visible edition before reclaiming an abandoned one.
+- Edition refresh uses an existing game association and leaves the reading positions file untouched. The import dialog can use `guides.link_offline` to open an existing offline copy for a second game. This explicit local operation creates its missing bookmark after checking the offline inputs. The next successful edition commit signs the updated membership. After the last game was removed, a missing status for a withdrawn v2 edition can include its current publication ID. A separate player confirmation links the game for reimport only if the same withdrawal is still current. This creates a bookmark; reading requires a new successful download. The player-facing reader resolves images with the guide ID and edition that supplied the HTML. A missing or stale edition cannot borrow an image from the shared URL cache. An enrolled guide rejects generic prepare/commit, and turning the feature off blocks further publishing while retaining current reads and intentional removal. `reader_positions.forget` removes the named game from the receipt before removing its progress, leaving other games on the same edition.
+- After a successful v2 switch, a durable empty `guide-sources-v1/<guideId>.v2` file sets the minimum receipt version for both new plugins. A missing or downgraded receipt then requires an explicit refresh. Startup also completes this marker for a selected v2 edition after a process interruption. On startup, orphan recovery reads edition inputs only when another edition would be removed and keeps both if the selected content fails its hashes. Guide and image pool clears revoke participating editions. Viewing, checking status and restarting never organize Decky AI cards. Card preparation remains a separate player action. Old sidecars do not share all publication and clear operations. In particular, an upstream sidecar predating receipts can successfully clear its raw cache without notifying a new reader about the immutable edition. Do not mix such processes with enabled installations.
+- Numeric Steam guides use the existing Steam fetch, ordinary prepare/commit and per-game positions. Their commits do not carry the Heybox publisher's game/edition transaction. Enrolling them requires covering Steam refresh-on-read, explicit download, associations and cache eviction together. This version leaves the numeric guide format and publication behavior unchanged.
 
 ## Confirmed on-device behavior
 
