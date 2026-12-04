@@ -143,23 +143,19 @@ fn usage(sibling: &Path, images_only: bool) -> io::Result<Usage> {
 pub(crate) struct Installed(Option<PathBuf>);
 
 impl Installed {
-    /// Caller holds Scope until it installs the ready record. Retain the
-    /// old generation while checking that old and new both fit the budget.
+    /// The caller reserves space for old and new under Scope and holds it
+    /// until it installs the ready record.
     pub(crate) fn new(
         cache: &Path,
         guide: &str,
         id: &str,
         body: &[u8],
         images: &StagedImages,
-        available_for_editions: u64,
     ) -> io::Result<(Self, BTreeMap<String, String>)> {
         let (root, guides, edition) = paths(cache, guide, id)?;
-        let wanted = images.total_bytes().map_err(io::Error::other)?;
-        if body.len() as u64 > crate::guides::MAX_CACHE_BYTES
-            || image_usage(cache)?.bytes.saturating_add(wanted) > available_for_editions
-        {
+        if body.len() as u64 > crate::guides::MAX_CACHE_BYTES {
             return Err(io::Error::other(
-                "insufficient quota for the complete new edition",
+                "guide edition body exceeds the size limit",
             ));
         }
         mkdir(&root)?;

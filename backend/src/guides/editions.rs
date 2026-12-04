@@ -142,18 +142,30 @@ impl GuideReader {
     ) -> Result<crate::edition_files::Installed, GuideError> {
         let guide = receipt["guideId"].as_str().expect("writer receipt");
         let id = receipt["publicationId"].as_str().expect("writer receipt");
-        let available = images
-            .refresh_quota()
-            .saturating_sub(images.legacy_disk_bytes());
-        let (installed, manifest) = crate::edition_files::Installed::new(
-            &self.cache_directory,
-            guide,
-            id,
-            bytes,
-            staged,
-            available,
-        )
-        .map_err(publication_error)?;
+        let wanted = staged.total_bytes().map_err(image_error)?;
+        let needed = crate::edition_files::image_usage(&self.cache_directory)
+            .map_err(publication_error)?
+            .bytes
+            .saturating_add(wanted);
+        let fits = || {
+            needed
+                <= images
+                    .refresh_quota()
+                    .saturating_sub(images.legacy_disk_bytes())
+        };
+        if !fits() {
+            // A different sidecar may have released its last pin lease since
+            // a prior migration. Retry retirement before refusing this update.
+            self.retire_migrated(images, None);
+            if !fits() {
+                return Err(publication_error(io::Error::other(
+                    "insufficient quota for the complete new edition",
+                )));
+            }
+        }
+        let (installed, manifest) =
+            crate::edition_files::Installed::new(&self.cache_directory, guide, id, bytes, staged)
+                .map_err(publication_error)?;
         receipt["version"] = json!(2);
         receipt["images"] = json!(manifest);
         receipt["bodySha256"] = json!(format!("{:x}", Sha256::digest(bytes)));
