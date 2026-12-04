@@ -102,13 +102,27 @@ impl GuideImageCache {
     }
 
     pub(crate) fn render_published(&self, name: &str, bytes: Vec<u8>) -> Result<Value, ImageError> {
+        Ok(response(self.published_image(name, bytes)?.as_ref(), true))
+    }
+
+    pub(crate) fn stage_published_image(
+        &self,
+        stage: &StagedImages,
+        url: &str,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), ImageError> {
+        let image = self.published_image(name, bytes)?;
+        self.stage_image(stage, url, &image)
+    }
+
+    fn published_image(&self, name: &str, bytes: Vec<u8>) -> Result<Arc<ImageData>, ImageError> {
         let mime = name
             .rsplit_once('.')
             .and_then(|(_, ext)| mime_for_extension(ext))
             .filter(|_| name.starts_with("offline-") && managed_cache_name(name))
             .ok_or_else(|| ImageError::validation("已发布的图片名称无效"))?;
-        let image = self.validate(mime, bytes)?;
-        Ok(response(&image, true))
+        self.validate(mime, bytes)
     }
 
     fn stage_image(

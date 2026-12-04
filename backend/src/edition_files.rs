@@ -20,7 +20,7 @@ fn settings(sibling: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 32
         && id
             .bytes()

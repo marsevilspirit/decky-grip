@@ -194,12 +194,33 @@ impl GuideImageCache {
     }
 
     fn build(cache_directory: PathBuf, fetcher: Arc<Fetcher>, limits: ImageLimits) -> Self {
+        let cache = Self::without_pruning(cache_directory, fetcher, limits);
+        {
+            let _disk = lock(&cache.disk_lock);
+            cache.prune_to_quota_locked();
+        }
+        cache
+    }
+
+    pub(crate) fn for_local_import(directory: PathBuf) -> Self {
+        Self::without_pruning(
+            directory,
+            Arc::new(|_, _, _| Err(ImageError::download("本地导入不使用网络"))),
+            ImageLimits::default(),
+        )
+    }
+
+    fn without_pruning(
+        cache_directory: PathBuf,
+        fetcher: Arc<Fetcher>,
+        limits: ImageLimits,
+    ) -> Self {
         let disk_limit = read_bounded_regular_file(&cache_directory.join("quota.json"), 128, None)
             .ok()
             .and_then(|(body, _)| serde_json::from_slice::<u64>(&body?).ok())
             .filter(|bytes| valid_disk_limit(*bytes))
             .unwrap_or(limits.max_disk_bytes as u64);
-        let cache = Self {
+        Self {
             cache_directory,
             fetcher,
             limits,
@@ -212,12 +233,7 @@ impl GuideImageCache {
             validation_reads: AtomicU64::new(0),
             #[cfg(test)]
             validation_decodes: AtomicU64::new(0),
-        };
-        {
-            let _disk = lock(&cache.disk_lock);
-            cache.prune_to_quota_locked();
         }
-        cache
     }
 
     pub fn get(&self, url: &str, allow_download: bool) -> Result<Option<Value>, ImageError> {

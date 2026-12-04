@@ -1,4 +1,6 @@
 mod editions;
+mod local_input;
+mod local_reimport;
 use crate::byte_lru::ByteLru;
 use crate::guide_html::{
     MAX_LABEL_CHARS, MAX_PAGE_NODES, MAX_PAGE_TEXT_CHARS, MAX_SANITIZED_HTML_BYTES, MAX_SECTIONS,
@@ -232,10 +234,41 @@ impl GuideReader {
         F: Fn(&str, Duration, usize) -> Result<Vec<u8>, GuideError> + Send + Sync + 'static,
         N: Fn() -> u64 + Send + Sync + 'static,
     {
-        let reader = Self {
-            cache_directory: cache_directory.into(),
-            fetcher: Arc::new(fetcher),
-            now_ms: Arc::new(now_ms),
+        let reader = Self::build(
+            cache_directory.into(),
+            Arc::new(fetcher),
+            Arc::new(now_ms),
+            limits,
+        );
+        if let Err(error) = crate::edition_files::recover(&reader.cache_directory) {
+            eprintln!("grip-sidecar: skipped guide edition recovery: {error}");
+        }
+        {
+            let _disk = lock(&reader.disk_lock);
+            reader.prune_to_quota_locked(None);
+        }
+        reader
+    }
+
+    pub(crate) fn for_local_import(directory: PathBuf) -> Self {
+        Self::build(
+            directory,
+            Arc::new(|_, _, _| Err(GuideError::cache("本地导入不使用网络"))),
+            Arc::new(system_now_ms),
+            GuideLimits::default(),
+        )
+    }
+
+    fn build(
+        cache_directory: PathBuf,
+        fetcher: Arc<Fetcher>,
+        now_ms: Arc<Clock>,
+        limits: GuideLimits,
+    ) -> Self {
+        Self {
+            cache_directory,
+            fetcher,
+            now_ms,
             limits,
             guide_locks: KeyLockPool::default(),
             memo: Mutex::new(MemoState::default()),
@@ -248,15 +281,7 @@ impl GuideReader {
             fail_publish_sync: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             validation_count: AtomicU64::new(0),
-        };
-        if let Err(error) = crate::edition_files::recover(&reader.cache_directory) {
-            eprintln!("grip-sidecar: skipped guide edition recovery: {error}");
         }
-        {
-            let _disk = lock(&reader.disk_lock);
-            reader.prune_to_quota_locked(None);
-        }
-        reader
     }
 
     pub fn get(&self, guide_id: &str, force_refresh: bool) -> Result<Value, GuideError> {

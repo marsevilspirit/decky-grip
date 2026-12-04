@@ -224,6 +224,7 @@ dependencies = [
  "httparse",
  "image",
  "libc",
+ "serde",
  "serde_json",
  "sha2",
  "subtle",

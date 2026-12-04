@@ -111,22 +111,7 @@ impl GuideReader {
         let mut receipt = Publication::ready(guide, binding.app, &binding.apps, Default::default())
             .map_err(publication_error)?;
         let id = receipt["publicationId"].as_str().unwrap().to_owned();
-        let available = images
-            .refresh_quota()
-            .saturating_sub(images.legacy_disk_bytes());
-        let (installed, manifest) = crate::edition_files::Installed::new(
-            &self.cache_directory,
-            guide,
-            &id,
-            &bytes,
-            staged,
-            available,
-        )
-        .map_err(publication_error)?;
-        receipt["version"] = json!(2);
-        receipt["images"] = json!(manifest);
-        receipt["bodySha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
-        Publication::check_size(&receipt).map_err(publication_error)?;
+        let installed = self.stage_edition(&mut receipt, &bytes, staged, images)?;
         binding
             .store
             .with_existing_apps(&format!("{}:{guide}", binding.app), |apps| {
@@ -135,11 +120,43 @@ impl GuideReader {
             })
             .map_err(|e| GuideError::cache(e.message()))?
             .map_err(publication_error)?;
-        if let Err(error) = crate::edition_files::reclaim(&self.cache_directory, guide, Some(&id)) {
-            eprintln!("grip-sidecar: skipped old guide edition cleanup: {error}");
-        }
+        self.reclaim_editions(guide, &id);
         document["publicationId"] = json!(id);
         Ok(with_cache_status(&document, true, false))
+    }
+
+    pub(super) fn stage_edition(
+        &self,
+        receipt: &mut Value,
+        bytes: &[u8],
+        staged: &StagedImages,
+        images: &GuideImageCache,
+    ) -> Result<crate::edition_files::Installed, GuideError> {
+        let guide = receipt["guideId"].as_str().expect("writer receipt");
+        let id = receipt["publicationId"].as_str().expect("writer receipt");
+        let available = images
+            .refresh_quota()
+            .saturating_sub(images.legacy_disk_bytes());
+        let (installed, manifest) = crate::edition_files::Installed::new(
+            &self.cache_directory,
+            guide,
+            id,
+            bytes,
+            staged,
+            available,
+        )
+        .map_err(publication_error)?;
+        receipt["version"] = json!(2);
+        receipt["images"] = json!(manifest);
+        receipt["bodySha256"] = json!(format!("{:x}", Sha256::digest(bytes)));
+        Publication::check_size(receipt).map_err(publication_error)?;
+        Ok(installed)
+    }
+
+    pub(super) fn reclaim_editions(&self, guide: &str, id: &str) {
+        if let Err(error) = crate::edition_files::reclaim(&self.cache_directory, guide, Some(id)) {
+            eprintln!("grip-sidecar: skipped old guide edition cleanup: {error}");
+        }
     }
 
     pub fn get_published_image(
@@ -234,7 +251,10 @@ impl GuideReader {
     }
 }
 
-fn image_entry<'a>(record: &'a Value, url: &str) -> Result<Option<(&'a str, &'a str)>, GuideError> {
+pub(super) fn image_entry<'a>(
+    record: &'a Value,
+    url: &str,
+) -> Result<Option<(&'a str, &'a str)>, GuideError> {
     let normalized = crate::guide_images::canonical_image_url(url)
         .map_err(|e| GuideError::validation(e.message()))?;
     let prefix = format!("offline-{:x}", Sha256::digest(normalized.as_bytes()));
