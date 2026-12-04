@@ -103,6 +103,7 @@ impl GuideReader {
                 .map_err(|e| GuideError::cache(e.message()))?
                 .map_err(publication_error)?;
             self.reclaim_editions(guide, &id);
+            self.retire_migrated(images, Some((guide, &id)));
             Ok(json!({"publicationId":id,"changed":true}))
         })
     }

@@ -388,6 +388,37 @@ impl GuideImageCache {
         Ok(self.stats())
     }
 
+    /// Remove only formerly pinned URLs proven unreferenced by guide retirement.
+    pub(crate) fn retire_pins(&self, urls: &HashSet<String>) -> Result<(), ImageError> {
+        if urls.is_empty() {
+            return Ok(());
+        }
+        let _disk = lock(&self.disk_lock);
+        match fs::symlink_metadata(&self.cache_directory) {
+            Ok(metadata) if metadata.is_dir() => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            _ => return Err(ImageError::download("旧图片目录不可用")),
+        }
+        for url in urls {
+            let canonical = canonical_image_url(url)?;
+            for (_, path) in self
+                .candidate_paths(&canonical)
+                .into_iter()
+                .filter(|(_, path)| offline_path(path))
+            {
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        lock(&self.validated).remove(&path);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(image_write_error(e)),
+                }
+            }
+            lock(&self.state).cache.remove(&canonical);
+        }
+        sync_directory(&self.cache_directory).map_err(image_write_error)
+    }
+
     /// The caller holds the body/staging locks and includes every live and pending guide.
     pub(crate) fn reclaim_unreferenced(
         &self,

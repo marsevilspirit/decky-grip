@@ -248,12 +248,20 @@ fn recover_guide(cache: &Path, guide: &str, dir: &Path) -> io::Result<()> {
     if editions.iter().all(|(name, _)| name == id) {
         return Ok(());
     }
+    if intact(cache, guide, &record)? {
+        reclaim(cache, guide, Some(id))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn intact(cache: &Path, guide: &str, record: &serde_json::Value) -> io::Result<bool> {
+    let id = record["publicationId"].as_str().expect("validated edition");
     let body = body_path(cache, guide, id)?;
     if !matches_digest(&body, crate::guides::MAX_CACHE_BYTES, &record["bodySha256"]) {
-        return Ok(());
+        return Ok(false);
     }
     let images = images_dir(cache, guide, id)?;
-    if record["images"]
+    Ok(record["images"]
         .as_object()
         .expect("validated manifest")
         .iter()
@@ -263,11 +271,7 @@ fn recover_guide(cache: &Path, guide: &str, dir: &Path) -> io::Result<()> {
                 crate::guide_images::MAX_IMAGE_BYTES as u64,
                 hash,
             )
-        })
-    {
-        reclaim(cache, guide, Some(id))?;
-    }
-    Ok(())
+        }))
 }
 
 pub(crate) fn recover(cache: &Path) -> io::Result<()> {

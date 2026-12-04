@@ -438,6 +438,10 @@ fn persist_floor(marker: &Path) -> io::Result<()> {
         .map_err(|_| io::Error::other("edition is selected but the minimum protocol could not be made durable; retry explicit refresh"))
 }
 
+pub(crate) fn has_edition_floor(records: &Path, guide: &str) -> io::Result<bool> {
+    floor(&records.join(format!("{guide}.json")))
+}
+
 fn floor(marker: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(marker.with_extension("v2")) {
         Ok(m) if m.is_file() && m.len() == 0 => Ok(true),

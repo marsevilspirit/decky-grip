@@ -830,6 +830,7 @@ pub fn serve_with_hotkey_roots(
     let images = Arc::new(GuideImageCache::new(path.with_file_name("images")));
     #[cfg(test)]
     let images = Arc::new(tests::refresh_fixture_images(path.with_file_name("images")));
+    guides.resume_retirement(&images);
     lock(&monitor).start()?;
 
     thread::scope(|scope| {

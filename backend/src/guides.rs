@@ -1,6 +1,7 @@
 mod editions;
 mod local_input;
 mod local_reimport;
+mod retire;
 use crate::byte_lru::ByteLru;
 use crate::guide_html::{
     MAX_LABEL_CHARS, MAX_PAGE_NODES, MAX_PAGE_TEXT_CHARS, MAX_SANITIZED_HTML_BYTES, MAX_SECTIONS,
@@ -193,6 +194,7 @@ enum Stage {
 }
 
 struct PreparedGuide {
+    _legacy_pins: Option<fs::File>,
     publication_snapshot: Option<[u8; 32]>,
     imported: bool,
     refresh: Option<Arc<StagedImages>>,
@@ -532,9 +534,15 @@ impl GuideReader {
             Some(p) => p.current(&guide_id, true).map_err(publication_error)?,
             None => None,
         };
+        let legacy_pins = if refresh.is_none() && !document_image_urls(&document)?.is_empty() {
+            Some(retire::protect_pins(&self.cache_directory)?)
+        } else {
+            None
+        };
         prepared.insert(
             guide_id,
             PreparedGuide {
+                _legacy_pins: legacy_pins,
                 publication_snapshot,
                 imported: stage != Stage::Download,
                 refresh,
@@ -632,6 +640,10 @@ impl GuideReader {
                         binding,
                     )?;
                     prepared.remove(guide_id);
+                    self.retire_migrated(
+                        images,
+                        updated["publicationId"].as_str().map(|id| (guide_id, id)),
+                    );
                     return Ok(updated);
                 }
             }
@@ -679,6 +691,7 @@ impl GuideReader {
                 }
             }
             drop(images_guard);
+            self.retire_migrated(images, None);
             self.reclaim_images_locked(images, &prepared, OrphanImages::OfflineOnly);
             Ok(with_cache_status(&document, true, false))
         })
@@ -699,6 +712,7 @@ impl GuideReader {
             .is_some_and(|candidate| candidate.token == token)
         {
             prepared.remove(guide_id);
+            self.retire_migrated(images, None);
             self.reclaim_images_locked(images, &prepared, OrphanImages::RetryCache);
             return Ok(true);
         }
