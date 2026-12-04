@@ -7,7 +7,7 @@ use crate::storage::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -65,12 +65,30 @@ impl Scope {
             for entry in fs::read_dir(&self.directory)? {
                 let entry = entry?;
                 let name = entry.file_name();
-                if let Some(id) = name
+                if let Some((id, ext)) = name
                     .to_str()
-                    .and_then(|name| name.strip_suffix(".json"))
-                    .filter(|id| heybox_id(id).is_some())
+                    .and_then(|name| name.rsplit_once('.'))
+                    .filter(|(id, _)| heybox_id(id).is_some())
                 {
-                    pending(&entry.path(), id)?;
+                    match ext {
+                        "epoch" => {
+                            renew_epoch(&entry.path())?;
+                        }
+                        "json" => {
+                            if let Some((record, _)) = read_record(&entry.path(), id)? {
+                                let v = record["version"].as_u64().unwrap();
+                                pending(&entry.path(), id, v)?;
+                                if v == 2 {
+                                    crate::edition_files::reclaim(
+                                        &self.directory.with_file_name("guides"),
+                                        id,
+                                        None,
+                                    )?;
+                                }
+                            }
+                        }
+                        _ => (),
+                    }
                 }
             }
         }
@@ -81,7 +99,7 @@ impl Scope {
 pub(crate) struct Publication {
     _scope: Scope,
     _guide: Option<StoreLock>,
-    marker: Option<PathBuf>,
+    marker: PathBuf,
     enroll: bool,
 }
 
@@ -110,44 +128,56 @@ impl Publication {
         } else {
             None
         };
-        let marker = match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() => Some(path),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => enroll.then_some(path),
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             _ => return Err(io::Error::other("unsafe guide publication marker")),
-        };
+        }
         Ok(Some(Self {
             _scope: scope,
             _guide: guide,
-            marker,
+            marker: path,
             enroll,
         }))
     }
 
-    /// The first valid staged import creates a sticky, revocable generation
-    /// even when a clear or removal happens before any body is installed.
+    /// A first, unpublished import reserves a private epoch. Readers continue to
+    /// use their normal offline files until the new publication actually commits.
     pub(crate) fn current(&self, id: &str, stage: bool) -> io::Result<Option<[u8; 32]>> {
-        let Some(path) = &self.marker else {
-            return Ok(None);
-        };
-        if let Some((_, fingerprint)) = read_record(path, id)? {
+        if let Some((_, fingerprint)) = read_record(&self.marker, id)? {
             return Ok(Some(fingerprint));
         }
-        if stage && self.enroll {
-            return pending(path, id).map(Some);
+        let epoch = self.marker.with_extension("epoch");
+        match read_bounded_regular_file(&epoch, 32, None) {
+            Ok((Some(bytes), _)) if valid_id_bytes(&bytes) => {
+                Ok(Some(Sha256::digest(bytes).into()))
+            }
+            Err(ReadError::Missing) if stage && self.enroll => renew_epoch(&epoch).map(Some),
+            Err(ReadError::Missing) => Ok(None),
+            _ => Err(io::Error::other("invalid unpublished guide epoch")),
         }
-        Ok(None)
+    }
+
+    pub(super) fn has_floor(&self) -> io::Result<bool> {
+        floor(&self.marker)
+    }
+
+    pub(super) fn record(&self, id: &str) -> io::Result<Option<Value>> {
+        read_record(&self.marker, id).map(|r| r.map(|(record, _)| record))
     }
 
     pub(crate) fn forget(&self, app: &str, id: &str, row_exists: bool) -> io::Result<()> {
-        let Some(path) = &self.marker else {
-            return Ok(());
-        };
+        let path = &self.marker;
         let Some((mut record, _)) = read_record(path, id)? else {
+            if row_exists {
+                self.revoke_unpublished()?;
+            }
             return Ok(());
         };
+        let version = record["version"].as_u64().unwrap();
         if record["state"] == "pending" {
             if row_exists {
-                pending(path, id)?;
+                pending(path, id, version)?;
             }
             return Ok(());
         }
@@ -160,7 +190,14 @@ impl Publication {
             return Ok(());
         }
         if apps.is_empty() {
-            pending(path, id)?;
+            pending(path, id, version)?;
+            if version == 2 {
+                crate::edition_files::reclaim(
+                    &self._scope.directory.with_file_name("guides"),
+                    id,
+                    None,
+                )?;
+            }
         } else {
             replace(path, &record)?;
         }
@@ -168,10 +205,44 @@ impl Publication {
     }
 
     pub(crate) fn pending(&self, id: &str) -> io::Result<()> {
-        if let Some(path) = &self.marker {
-            pending(path, id)?;
+        if let Some((record, _)) = read_record(&self.marker, id)? {
+            let v = record["version"].as_u64().unwrap();
+            pending(&self.marker, id, v)?;
+            if v == 2 {
+                crate::edition_files::reclaim(
+                    &self._scope.directory.with_file_name("guides"),
+                    id,
+                    None,
+                )?;
+            }
+        } else {
+            self.revoke_unpublished()?;
         }
         Ok(())
+    }
+
+    fn revoke_unpublished(&self) -> io::Result<()> {
+        let epoch = self.marker.with_extension("epoch");
+        match fs::symlink_metadata(&epoch) {
+            Ok(m) if m.is_file() => {
+                renew_epoch(&epoch)?;
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            _ => Err(io::Error::other("invalid unpublished guide epoch")),
+        }
+    }
+
+    pub(super) fn before_legacy_write(&self, id: &str) -> io::Result<()> {
+        if self.enroll && self.record(id)?.is_none() {
+            pending(&self.marker, id, 1)?;
+            Ok(())
+        } else {
+            self.pending(id)
+        }
+    }
+    pub(super) fn check_size(receipt: &Value) -> io::Result<()> {
+        encode(receipt).map(|_| ())
     }
 
     pub(crate) fn publishes(&self) -> bool {
@@ -189,11 +260,27 @@ impl Publication {
         Ok(receipt)
     }
 
+    pub(crate) fn switch_edition(
+        &self,
+        receipt: &Value,
+        installed: crate::edition_files::Installed,
+    ) -> io::Result<()> {
+        match atomic_replace(&self.marker, ".source-", ".tmp", &encode(receipt)?) {
+            Ok(()) => {
+                installed.keep();
+                persist_floor(&self.marker)
+            }
+            Err(AtomicReplaceError::Durability) => {
+                installed.keep(); // renamed pointer may survive reboot; never remove its data
+                Err(io::Error::other(
+                    "guide edition installed but pointer durability is uncertain",
+                ))
+            }
+            Err(_) => Err(io::Error::other("cannot switch guide edition")),
+        }
+    }
     pub(crate) fn publish(&self, mut receipt: Value, digest: String) -> io::Result<()> {
-        let path = self
-            .marker
-            .as_ref()
-            .ok_or_else(|| io::Error::other("missing publication marker"))?;
+        let path = &self.marker;
         receipt["bodySha256"] = Value::String(digest);
         match atomic_replace(path, ".source-", ".tmp", &encode(&receipt)?) {
             Ok(()) => Ok(()),
@@ -202,7 +289,7 @@ impl Publication {
                 let id = receipt["guideId"]
                     .as_str()
                     .expect("ready has a validated guide id");
-                pending(path, id).map_err(|_| {
+                pending(path, id, 1).map_err(|_| {
                     io::Error::other("guide publication durability unknown; revocation also failed")
                 })?;
                 Err(io::Error::other(
@@ -220,9 +307,10 @@ fn random_id() -> io::Result<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(random)))
 }
 
-fn pending(path: &Path, id: &str) -> io::Result<[u8; 32]> {
+fn pending(path: &Path, id: &str, version: u64) -> io::Result<[u8; 32]> {
     let publication_id = random_id()?;
-    let record = json!({"version":1,"guideId":id,"state":"pending","publicationId":publication_id});
+    let record =
+        json!({"version":version,"guideId":id,"state":"pending","publicationId":publication_id});
     replace(path, &record)?;
     Ok(Sha256::digest(encode(&record)?).into())
 }
@@ -231,21 +319,152 @@ fn read_record(path: &Path, id: &str) -> io::Result<Option<(Value, [u8; 32])>> {
     match read_bounded_regular_file(path, MAX_RECORD, None) {
         Ok((Some(bytes), _)) => {
             let record: Value = serde_json::from_slice(&bytes)?;
-            if record["version"] != 1
-                || record["guideId"] != id
-                || !matches!(record["state"].as_str(), Some("ready" | "pending"))
-                || !record["publicationId"].as_str().is_some_and(|s| {
-                    s.len() == 32
-                        && s.bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                })
-            {
-                return Err(io::Error::other("unknown guide publication"));
+            if !valid_record(&record, id) {
+                return Err(io::Error::other("unknown or malformed guide publication"));
             }
             Ok(Some((record, Sha256::digest(&bytes).into())))
         }
         Err(ReadError::Missing) => Ok(None),
         _ => Err(io::Error::other("cannot read guide publication")),
+    }
+}
+
+fn lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn valid_record(record: &Value, id: &str) -> bool {
+    let Some(fields) = record.as_object() else {
+        return false;
+    };
+    if !matches!(record["version"].as_u64(), Some(1 | 2))
+        || record["guideId"] != id
+        || !record["publicationId"]
+            .as_str()
+            .is_some_and(|s| lower_hex(s, 32))
+    {
+        return false;
+    }
+    if record["state"] == "pending" {
+        return fields.len() == 4;
+    }
+    if fields.len() != 8
+        || record["state"] != "ready"
+        || !record["appId"]
+            .as_str()
+            .is_some_and(crate::positions::valid_id)
+        || !record["bodySha256"]
+            .as_str()
+            .is_some_and(|s| lower_hex(s, 64))
+    {
+        return false;
+    }
+    let Some(apps) = record["appIds"].as_array() else {
+        return false;
+    };
+    if apps.is_empty()
+        || !apps
+            .iter()
+            .all(|a| a.as_str().is_some_and(crate::positions::valid_id))
+        || !apps
+            .windows(2)
+            .all(|pair| pair[0].as_str() < pair[1].as_str())
+    {
+        return false;
+    }
+    let Some(images) = record["images"].as_object() else {
+        return false;
+    };
+    let mut unique = HashSet::new();
+    images.iter().all(|(file, hash)| {
+        let Some((url, ext)) = file
+            .strip_prefix("offline-")
+            .and_then(|name| name.split_once('.'))
+        else {
+            return false;
+        };
+        lower_hex(url, 64)
+            && matches!(ext, "gif" | "jpg" | "png" | "webp")
+            && hash.as_str().is_some_and(|s| lower_hex(s, 64))
+            && unique.insert(url)
+    })
+}
+
+fn valid_id_bytes(bytes: &[u8]) -> bool {
+    bytes.len() == 32
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+fn renew_epoch(path: &Path) -> io::Result<[u8; 32]> {
+    let value = random_id()?;
+    atomic_replace(path, ".source-", ".tmp", value.as_bytes())
+        .map_err(|_| io::Error::other("cannot update unpublished guide epoch"))?;
+    Ok(Sha256::digest(value.as_bytes()).into())
+}
+
+/// Read the pointer once for a GRIP body/image lookup. A v2 tombstone never
+/// selects the legacy body even if it still exists in the shared directory.
+pub(crate) fn edition_record(cache: &Path, id: &str) -> io::Result<Option<Value>> {
+    Ok(current_record(cache, id)?.filter(|r| r["version"] == 2))
+}
+
+pub(crate) fn current_record(cache: &Path, id: &str) -> io::Result<Option<Value>> {
+    if heybox_id(id).is_none() {
+        return Ok(None);
+    }
+    let directory = cache.with_file_name(DIRECTORY);
+    match fs::symlink_metadata(&directory) {
+        Ok(m) if m.is_dir() => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err(io::Error::other("unsafe guide publication directory")),
+    }
+    let path = directory.join(format!("{id}.json"));
+    let record = read_record(&path, id)?.map(|(record, _)| record);
+    if floor(&path)? && record.as_ref().is_none_or(|r| r["version"] != 2) {
+        return Err(io::Error::other(
+            "guide requires its published v2 edition; explicitly refresh to recover",
+        ));
+    }
+    Ok(record)
+}
+
+pub(crate) fn reimport_publication_id(cache: &Path, id: &str) -> io::Result<Option<String>> {
+    let Some(record) =
+        current_record(cache, id)?.filter(|r| r["version"] == 2 && r["state"] == "pending")
+    else {
+        return Ok(None);
+    };
+    let path = cache.with_file_name(DIRECTORY).join(format!("{id}.json"));
+    Ok(floor(&path)?.then(|| record["publicationId"].as_str().unwrap().to_owned()))
+}
+
+/// Called under the settings lock with a verified current v2 edition.
+pub(crate) fn ensure_edition_floor(cache: &Path, id: &str) -> io::Result<()> {
+    if heybox_id(id).is_none() {
+        return Err(io::Error::other("invalid edition guide id"));
+    }
+    persist_floor(&cache.with_file_name(DIRECTORY).join(format!("{id}.json")))
+}
+
+fn persist_floor(marker: &Path) -> io::Result<()> {
+    if floor(marker)? {
+        return Ok(());
+    }
+    atomic_replace(&marker.with_extension("v2"), ".source-", ".tmp", b"")
+        .map_err(|_| io::Error::other("edition is selected but the minimum protocol could not be made durable; retry explicit refresh"))
+}
+
+fn floor(marker: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(marker.with_extension("v2")) {
+        Ok(m) if m.is_file() && m.len() == 0 => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        _ => Err(io::Error::other(
+            "invalid minimum guide publication protocol",
+        )),
     }
 }
 

@@ -134,7 +134,7 @@ impl Drop for GeneralLease<'_> {
 fn is_background_request(work: &Work) -> bool {
     matches!(work, Work::Capture(..))
         || matches!(work, Work::Request(request) if request_fields(request)
-        .is_ok_and(|(method, _)| matches!(method, "images.get" | "images.download" | "guides.download_status")))
+        .is_ok_and(|(method, _)| matches!(method, "images.get" | "images.download" | "guides.refresh_image" | "guides.get_published_image" | "guides.download_status")))
 }
 
 fn guide_request_id(work: &Work) -> Option<&str> {
@@ -149,6 +149,7 @@ fn guide_request_id(work: &Work) -> Option<&str> {
         method,
         "guides.get"
             | "guides.get_cached"
+            | "guides.link_offline"
             | "guides.remove_offline"
             | "guides.prepare"
             | "guides.commit"
@@ -216,6 +217,7 @@ fn guide_error_kind(kind: GuideErrorKind) -> &'static str {
         GuideErrorKind::Download => "download",
         GuideErrorKind::Parse => "parse",
         GuideErrorKind::Cache => "cache",
+        GuideErrorKind::Capacity => "capacity",
     }
 }
 
@@ -257,6 +259,15 @@ fn dispatch_general(
             }))
         }
         "guides.prepare_import" => {
+            if params.is_some_and(|value| value.get("force_refresh").is_some()) {
+                let object = params_with_fields(params, &["guide", "force_refresh"])?;
+                let refresh = object["force_refresh"]
+                    .as_bool()
+                    .ok_or(StoreError::Validation("force_refresh must be a boolean"))?;
+                return guides
+                    .prepare_import_with_refresh(&object["guide"], images, refresh)
+                    .map_err(RequestError::Guide);
+            }
             let object = params_with_fields(params, &["guide"])?;
             guides
                 .prepare_import(&object["guide"], images)
@@ -350,7 +361,14 @@ fn dispatch_general(
                 return Ok(guide.unwrap_or(Value::Null));
             }
             let Some(guide) = guide else {
-                return Ok(json!({"state": "missing", "completed": 0, "total": 0}));
+                let mut status = json!({"state": "missing", "completed": 0, "total": 0});
+                if let Some(id) = guides
+                    .reimport_publication_id(guide_id)
+                    .map_err(RequestError::Guide)?
+                {
+                    status["reimportPublicationId"] = json!(id);
+                }
+                return Ok(status);
             };
             let mut urls = HashSet::new();
             for section in guide["sections"]
@@ -364,15 +382,56 @@ fn dispatch_general(
                         })?,
                 );
             }
-            let mut completed = 0;
-            for url in &urls {
-                completed += usize::from(images.is_downloaded(url).map_err(RequestError::Image)?);
-            }
+            let completed = if let Some(publication_id) = guide["publicationId"].as_str() {
+                guides
+                    .published_image_count(guide_id, publication_id, &urls)
+                    .map_err(RequestError::Guide)?
+            } else {
+                let mut completed = 0;
+                for url in &urls {
+                    completed +=
+                        usize::from(images.is_downloaded(url).map_err(RequestError::Image)?);
+                }
+                completed
+            };
             Ok(json!({
                 "state": if completed == urls.len() && guide["offline"] == true { "complete" } else { "partial" },
                 "completed": completed,
                 "total": urls.len(),
             }))
+        }
+        "guides.link_offline" => {
+            let fields: &[&str] =
+                if params.is_some_and(|p| p.get("reimport_publication_id").is_some()) {
+                    &["guide_id", "app_id", "reimport_publication_id"]
+                } else {
+                    &["guide_id", "app_id"]
+                };
+            let object = params_with_fields(params, fields)?;
+            let reimport_id = object
+                .get("reimport_publication_id")
+                .map(|v| {
+                    v.as_str()
+                        .filter(|id| {
+                            id.len() == 32
+                                && id
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        })
+                        .ok_or(StoreError::Validation("invalid reimport_publication_id"))
+                })
+                .transpose()?;
+            let guide_id = object["guide_id"]
+                .as_str()
+                .ok_or(StoreError::Validation("invalid guide_id"))?;
+            let app_id = object["app_id"]
+                .as_str()
+                .ok_or(StoreError::Validation("invalid app_id"))?;
+            crate::reader_positions::validate_guide_key(&format!("{app_id}:{guide_id}"))?;
+            guides
+                .link_offline(guide_id, app_id, reader_store, images, reimport_id)
+                .map(Value::Bool)
+                .map_err(RequestError::Guide)
         }
         "guides.list" => {
             let object = params_with_fields(params, &["app_id"])?;
@@ -426,6 +485,39 @@ fn dispatch_general(
         "guides.stats" => {
             empty_params(params)?;
             guides.cache_stats().map_err(RequestError::Guide)
+        }
+        "guides.refresh_image" => {
+            let object = params_with_fields(params, &["guide_id", "token", "url"])?;
+            let guide_id = object["guide_id"]
+                .as_str()
+                .ok_or(StoreError::Validation("invalid guide_id"))?;
+            let token = object["token"]
+                .as_str()
+                .ok_or(StoreError::Validation("invalid token"))?;
+            let url = object["url"]
+                .as_str()
+                .ok_or(StoreError::Validation("invalid image URL"))?;
+            Ok(json!(
+                guides
+                    .refresh_image(guide_id, token, url, images)
+                    .map_err(RequestError::Guide)?
+            ))
+        }
+        "guides.get_published_image" => {
+            let object = params_with_fields(params, &["guide_id", "publication_id", "url"])?;
+            let guide_id = object["guide_id"]
+                .as_str()
+                .ok_or(StoreError::Validation("invalid guide_id"))?;
+            let publication_id = object["publication_id"]
+                .as_str()
+                .ok_or(StoreError::Validation("invalid publication_id"))?;
+            let url = object["url"]
+                .as_str()
+                .ok_or(StoreError::Validation("invalid image URL"))?;
+            Ok(guides
+                .get_published_image(guide_id, publication_id, url, images)
+                .map_err(RequestError::Guide)?
+                .unwrap_or(Value::Null))
         }
         "images.get" => {
             let object = params_with_fields(params, &["url", "allow_download"])?;
@@ -734,7 +826,10 @@ pub fn serve_with_hotkey_roots(
         proc_root,
     )));
     let guides = Arc::new(GuideReader::new(path.with_file_name("guides")));
+    #[cfg(not(test))]
     let images = Arc::new(GuideImageCache::new(path.with_file_name("images")));
+    #[cfg(test)]
+    let images = Arc::new(tests::refresh_fixture_images(path.with_file_name("images")));
     lock(&monitor).start()?;
 
     thread::scope(|scope| {
@@ -887,6 +982,8 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
+
+    include!("../tests/fixtures/refresh_rpc.rs");
 
     #[derive(Clone, Default)]
     struct SharedOutput(Arc<Mutex<Vec<u8>>>);
@@ -1295,6 +1392,7 @@ mod tests {
         assert_eq!(guide_error_kind(GuideErrorKind::Download), "download");
         assert_eq!(guide_error_kind(GuideErrorKind::Parse), "parse");
         assert_eq!(guide_error_kind(GuideErrorKind::Cache), "cache");
+        assert_eq!(guide_error_kind(GuideErrorKind::Capacity), "capacity");
     }
 
     #[test]

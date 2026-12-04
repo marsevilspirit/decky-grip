@@ -223,6 +223,25 @@ impl ReaderPositionStore {
             .unwrap_or(Value::Null))
     }
 
+    /// The v2 pointer is the only commit point. Hold existing membership stable
+    /// through the callback without creating a row or moving the reader's bookmark.
+    pub(super) fn with_existing_apps<T>(
+        &self,
+        key: &str,
+        publish: impl FnOnce(Vec<String>) -> T,
+    ) -> Result<T, StoreError> {
+        validate_guide_key(key)?;
+        let _lock = acquire_store_lock(&self.path)
+            .map_err(|_| StoreError::Storage("could not lock reader_positions.json"))?;
+        let document = self.read_document()?;
+        if !document.positions.contains_key(key) {
+            return Err(StoreError::Validation(
+                "请先将指南关联到当前游戏，再刷新离线图文",
+            ));
+        }
+        Ok(publish(document.apps(key)))
+    }
+
     pub(super) fn import_apps(&self, key: &str) -> Result<Vec<String>, StoreError> {
         validate_guide_key(key)?;
         Ok(self.read_document()?.apps(key))
@@ -259,10 +278,28 @@ impl ReaderPositionStore {
         guide_key: &str,
         collect: bool,
     ) -> Result<(Value, Vec<String>), StoreError> {
+        self.associate(guide_key, collect, false)
+    }
+
+    pub(super) fn link_if_missing(&self, guide_key: &str) -> Result<(), StoreError> {
+        self.associate(guide_key, false, true).map(|_| ())
+    }
+
+    fn associate(
+        &self,
+        guide_key: &str,
+        collect: bool,
+        only_new: bool,
+    ) -> Result<(Value, Vec<String>), StoreError> {
         validate_guide_key(guide_key)?;
         let _lock = acquire_store_lock(&self.path)
             .map_err(|_| StoreError::Storage("could not lock reader_positions.json"))?;
         let mut document = self.read_document()?;
+        if only_new {
+            if let Some(position) = document.positions.get(guide_key) {
+                return Ok((reader_position_value(position), Vec::new()));
+            }
+        }
         let updated_at_ms = document.next_updated_at_ms()?;
         let position = document
             .positions

@@ -1,4 +1,5 @@
 mod byte_lru;
+mod edition_files;
 pub mod guide_html;
 pub mod guide_images;
 mod guide_sources;
