@@ -652,6 +652,10 @@ impl GuideImageCache {
             .into_iter()
             .filter_map(|(_, path)| path.file_name().map(|name| name.to_owned()))
             .collect::<Vec<_>>();
+        // The fetch is complete. Keep actual image replacement outside another
+        // process's validation-to-publication window.
+        let _publication =
+            crate::guide_sources::Scope::lock(&self.cache_directory).map_err(image_write_error)?;
         let _disk = lock(&self.disk_lock);
         {
             let state = lock(&self.state);

@@ -66,19 +66,27 @@ Both states contain `version: 1`, `guideId`, and a fresh 32-character lowercase
 hex `publicationId`. A commit checks the offline images and manifest size, then writes a new
 `pending` immediately before installing the body. Failure of these checks
 preserves the previous publication. Only after the game association is
-saved does it publish `ready` with `appId`, `bodySha256` and `images` (offline
+saved does it publish `ready` with the initiating `appId`, the sorted list
+of currently associated games `appIds`, `bodySha256` and `images` (offline
 image filename to SHA-256). The hashes cover the exact installed JSON bytes,
 including its final newline, and the bytes validated for each pinned image.
 The record fits in 64 KiB and uses an fsynced temporary file and atomic rename.
 A final directory-sync failure attempts to revoke the visible result. Failure
 of the revocation as well leaves the on-disk outcome uncertain.
 
-A generic commit, removal, guide or image cache clear, or repair that resets
+Each RPC commit accepts its matching prepare token. A generic commit of an enrolled guide, removal, guide or image cache clear, or repair that resets
 damaged associations revokes enrolled records before changing the cache.
 Disabling enrollment retains this protection. Current game membership and the
 actual inputs used for indexing still require consumer checks. Each successful commit signs a new publication, even for the same article.
-The cached JSON includes the capture timestamp. An older sidecar, direct filesystem writes and
-independent image eviction or reclamation do not all participate in this protocol.
+The cached JSON includes the capture timestamp.
+
+`reader_positions.forget` takes one `guide_key` and returns `removed`. It
+removes that game from the receipt before deleting its reading-position entry.
+Remaining games keep their publication and progress. Removing the last game
+leaves a fresh `pending`. Saving a reading position alone cannot add a game
+back to a ready receipt. Staged writers compare the full bounded receipt, so
+a concurrent revocation also requires a new prepare. An older sidecar, direct filesystem writes and
+startup quota maintenance and failed cache-read cleanup do not all participate in this protocol.
 
 ## Confirmed on-device behavior
 

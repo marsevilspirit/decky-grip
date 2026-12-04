@@ -309,13 +309,25 @@ fn dispatch_general(
                 crate::reader_positions::validate_guide_key(&guide_key)?;
                 // Reject invalid/corrupt association storage before publishing. The
                 // final touch reads again under flock, preserving concurrent scrolls.
-                reader_store.get(&guide_key)?;
+                let apps = if crate::guide_sources::enabled()
+                    && crate::guide_html::heybox_id(guide_id).is_some()
+                {
+                    reader_store.import_apps(&guide_key)?
+                } else {
+                    reader_store.get(&guide_key)?;
+                    Vec::new()
+                };
+                let association = crate::guides::ImportAssociation {
+                    app: app_id,
+                    store: reader_store,
+                    apps,
+                };
                 guides
-                    .commit_with_association(guide_id, token, images, Some((app_id, reader_store)))
+                    .commit_staged(guide_id, token, images, Some(association), true)
                     .map_err(RequestError::Guide)
             } else if method == "guides.commit" {
                 guides
-                    .commit(guide_id, token, images)
+                    .commit_staged(guide_id, token, images, None, true)
                     .map_err(RequestError::Guide)
             } else {
                 guides

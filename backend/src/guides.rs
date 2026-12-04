@@ -174,8 +174,15 @@ enum CacheRead {
     Summary,
 }
 
+pub(crate) struct ImportAssociation<'a> {
+    pub(crate) app: &'a str,
+    pub(crate) store: &'a ReaderPositionStore,
+    pub(crate) apps: Vec<String>,
+}
+
 struct PreparedGuide {
-    publication_id: Option<String>,
+    publication_snapshot: Option<[u8; 32]>,
+    imported: bool,
     token: String,
     document: Value,
     generation: u64,
@@ -282,6 +289,7 @@ impl GuideReader {
                 generation,
                 images,
                 publication.as_ref(),
+                false,
             )
         })
     }
@@ -372,7 +380,14 @@ impl GuideReader {
             }
             let publication = Publication::lock(&self.cache_directory, guide_id, true)
                 .map_err(publication_error)?;
-            self.stage(document, false, generation, images, publication.as_ref())
+            self.stage(
+                document,
+                false,
+                generation,
+                images,
+                publication.as_ref(),
+                true,
+            )
         })
     }
 
@@ -383,6 +398,7 @@ impl GuideReader {
         generation: u64,
         images: &GuideImageCache,
         publication: Option<&Publication>,
+        imported: bool,
     ) -> Result<Value, GuideError> {
         let guide_id = document["guideId"]
             .as_str()
@@ -391,6 +407,7 @@ impl GuideReader {
         let bytes = serde_json::to_vec(&document)
             .map_err(|_| GuideError::cache("指南无法编码"))?
             .len();
+        let _gc_scope = self.gc_scope(publication)?;
         let _disk = lock(&self.disk_lock);
         if generation != *lock(&self.generation) {
             return Err(GuideError::cache("缓存已清理，请重新下载"));
@@ -419,14 +436,15 @@ impl GuideReader {
             from_cache,
             is_stale((self.now_ms)(), fetched_at(&document)),
         );
-        let publication_id = match publication {
+        let publication_snapshot = match publication {
             Some(p) => p.current(&guide_id, true).map_err(publication_error)?,
             None => None,
         };
         prepared.insert(
             guide_id,
             PreparedGuide {
-                publication_id,
+                publication_snapshot,
+                imported,
                 token: token.clone(),
                 document,
                 generation,
@@ -443,27 +461,31 @@ impl GuideReader {
         token: &str,
         images: &crate::guide_images::GuideImageCache,
     ) -> Result<Value, GuideError> {
-        self.commit_with_association(guide_id, token, images, None)
+        self.commit_staged(guide_id, token, images, None, false)
     }
 
-    pub(crate) fn commit_with_association(
+    pub(crate) fn commit_staged(
         &self,
         guide_id: &str,
         token: &str,
         images: &GuideImageCache,
-        association: Option<(&str, &ReaderPositionStore)>,
+        association: Option<ImportAssociation<'_>>,
+        check_origin: bool,
     ) -> Result<Value, GuideError> {
         validate_guide_id(guide_id)?;
         self.guide_locks.with(guide_id, || {
             let publication =
                 Publication::lock(&self.cache_directory, guide_id, association.is_some())
                     .map_err(publication_error)?;
+            let _gc_scope = self.gc_scope(publication.as_ref())?;
             let _disk = lock(&self.disk_lock);
             let mut prepared = lock(&self.prepared);
             let candidate = prepared
                 .get(guide_id)
                 .filter(|candidate| {
-                    candidate.token == token && candidate.generation == *lock(&self.generation)
+                    candidate.token == token
+                        && candidate.generation == *lock(&self.generation)
+                        && (!check_origin || candidate.imported == association.is_some())
                 })
                 .ok_or_else(|| GuideError::cache("下载任务已失效，未替换原指南，请重试"))?;
             let urls = document_image_urls(&candidate.document)?;
@@ -471,7 +493,7 @@ impl GuideReader {
                 if publication
                     .current(guide_id, false)
                     .map_err(publication_error)?
-                    != candidate.publication_id
+                    != candidate.publication_snapshot
                 {
                     return Err(GuideError::cache("指南发布版本已变更，请重新导入"));
                 }
@@ -481,8 +503,9 @@ impl GuideReader {
                 .downloaded_guard(&urls, publish)
                 .map_err(|error| GuideError::cache(error.message()))?;
             let receipt = association
+                .as_ref()
                 .filter(|_| publish)
-                .map(|(app, _)| Publication::ready(guide_id, app, manifest))
+                .map(|a| Publication::ready(guide_id, a.app, &a.apps, manifest))
                 .transpose()
                 .map_err(publication_error)?;
             let mut document = candidate.document.clone();
@@ -492,13 +515,23 @@ impl GuideReader {
             }
             let digest = self.write_cache_unlocked(&document, publish)?;
             prepared.remove(guide_id);
-            if let Some((app, store)) = association {
-                store.touch(&format!("{app}:{guide_id}")).map_err(|error| {
+            if let Some(ImportAssociation { app, store, .. }) = association {
+                let key = format!("{app}:{guide_id}");
+                let apps = if publish {
+                    store.touch_with_apps(&key, true).map(|(_, apps)| apps)
+                } else {
+                    store.touch(&key).map(|_| Vec::new())
+                }
+                .map_err(|error| {
                     GuideError::cache(format!(
                         "图文已保存，但游戏关联记录保存失败，请重试导入：{}",
                         error.message()
                     ))
                 })?;
+                let receipt = receipt.map(|mut receipt| {
+                    receipt["appIds"] = json!(apps);
+                    receipt
+                });
                 if let (Some(publication), Some(receipt), Some(digest)) =
                     (&publication, receipt, digest)
                 {
@@ -520,6 +553,7 @@ impl GuideReader {
         images: &GuideImageCache,
     ) -> Result<bool, GuideError> {
         validate_guide_id(guide_id)?;
+        let _gc_scope = self.gc_scope(None)?;
         let _disk = lock(&self.disk_lock);
         let mut prepared = lock(&self.prepared);
         if prepared
@@ -653,8 +687,18 @@ impl GuideReader {
         }))
     }
 
+    fn gc_scope(&self, held: Option<&Publication>) -> Result<Option<Scope>, GuideError> {
+        if held.is_some() {
+            Ok(None)
+        } else {
+            Scope::lock(&self.cache_directory)
+                .map(Some)
+                .map_err(publication_error)
+        }
+    }
+
     pub(crate) fn revoke_publications(&self) -> Result<Scope, GuideError> {
-        let scope = Scope::lock(&self.cache_directory, true).map_err(publication_error)?;
+        let scope = Scope::lock(&self.cache_directory).map_err(publication_error)?;
         scope.revoke_all().map_err(publication_error)?;
         Ok(scope)
     }
@@ -667,6 +711,7 @@ impl GuideReader {
         validate_guide_id(guide_id)?;
         self.guide_locks.with(guide_id, || {
             let publication = Publication::lock(&self.cache_directory, guide_id, false).map_err(publication_error)?;
+            let _gc_scope = self.gc_scope(publication.as_ref())?;
             let _disk = lock(&self.disk_lock);
             let path = self.cache_path(guide_id);
             let metadata = match fs::symlink_metadata(&path) {

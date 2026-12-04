@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+#[path = "source_gc.rs"]
+mod source_gc;
+
 const ID: &str = "heybox-123456789012";
 const URL: &str = "https://imgheybox.max-c.com/web/bbs/a.png";
 
@@ -225,4 +229,89 @@ fn association_failure_after_body_install_keeps_the_new_body_pending() {
     assert_eq!(pending["state"], "pending");
     assert_ne!(pending["publicationId"], ready["publicationId"]);
     assert_eq!(document(&path), positions);
+}
+
+fn save(sidecar: &mut Sidecar, app: &str, scroll: f64) -> Value {
+    sidecar.call("reader_positions.save", json!({"guide_key":format!("{app}:{ID}"), "scroll_top":scroll, "section_id":"1","anchor_text":null,"anchor_offset":0}))
+}
+fn forget(sidecar: &mut Sidecar, app: &str) -> Value {
+    sidecar.call(
+        "reader_positions.forget",
+        json!({"guide_key":format!("{app}:{ID}")}),
+    )
+}
+
+#[test]
+fn shared_publication_collects_existing_games_and_forgetting_one_preserves_the_other() {
+    let temp = TestDirectory::new();
+    let root = &temp.0;
+    let mut writer = Sidecar::start(root, true);
+    let mut other = Sidecar::start(root, true);
+    assert_eq!(save(&mut writer, "2", 74.0)["ok"], true);
+    let b = save(&mut writer, "10", 12.5)["result"].clone();
+    let token = writer.stage("First", false);
+    assert_eq!(writer.commit(token, "2")["ok"], true);
+    let first = document(&marker(root));
+    assert_eq!(first["appIds"], json!(["10", "2"]));
+    let token = writer.stage("Second", false);
+    assert_eq!(writer.commit(token, "2")["ok"], true);
+    let second = document(&marker(root));
+    assert_eq!(second["appIds"], first["appIds"]);
+    assert_ne!(second["publicationId"], first["publicationId"]);
+    let stale = writer.stage("Withdrawn", false);
+    assert_eq!(forget(&mut other, "2")["result"], json!({"removed":true}));
+    let remaining = document(&marker(root));
+    let mut expected = second.clone();
+    expected["appIds"] = json!(["10"]);
+    assert_eq!(remaining, expected);
+    assert_eq!(forget(&mut other, "2")["result"], json!({"removed":false}));
+    assert_eq!(document(&marker(root)), remaining);
+    assert_eq!(
+        other.call(
+            "reader_positions.get",
+            json!({"guide_key":format!("10:{ID}")})
+        )["result"],
+        b
+    );
+    assert_eq!(save(&mut other, "2", 0.)["ok"], true);
+    assert_eq!(writer.commit(stale, "2")["ok"], false);
+    assert_eq!(document(&marker(root)), remaining);
+    assert_eq!(forget(&mut other, "10")["result"], json!({"removed":true}));
+    let last = document(&marker(root));
+    assert_eq!(last["state"], "pending");
+    assert_ne!(last["publicationId"], second["publicationId"]);
+}
+
+#[test]
+fn rpc_commits_reject_mismatched_stage_origins_before_any_publication_or_association() {
+    let temp = TestDirectory::new();
+    let root = &temp.0;
+    let mut plain = Sidecar::start(root, false);
+    let token = plain.stage("Old", false);
+    assert_eq!(plain.commit(token, "7")["ok"], true);
+    let mut enrolled = Sidecar::start(root, true);
+    let cached = enrolled.call(
+        "guides.prepare",
+        json!({"guide_id":ID,"force_refresh":false}),
+    );
+    assert_eq!(cached["ok"], true);
+    let positions = root.join("reader_positions.json");
+    let before = fs::read(&positions).unwrap();
+    let body = root.join("guides").join(format!("{ID}.json"));
+    let previous_body = fs::read(&body).unwrap();
+    assert_eq!(
+        enrolled.commit(cached["result"]["token"].clone(), "9")["ok"],
+        false
+    );
+    assert!(!marker(root).exists());
+    let staged = enrolled.stage("Fresh", false);
+    let pending = document(&marker(root));
+    assert_eq!(
+        enrolled.call("guides.commit", json!({"guide_id":ID,"token":staged}))["ok"],
+        false
+    );
+    assert_eq!(document(&marker(root)), pending);
+    assert_eq!(fs::read(&body).unwrap(), previous_body);
+    assert_eq!(fs::read(&positions).unwrap(), before);
+    assert_eq!(enrolled.commit(staged, "9")["ok"], true);
 }

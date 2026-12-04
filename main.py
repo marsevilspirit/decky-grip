@@ -394,6 +394,9 @@ class Plugin:
             "updatedAt": position["updated_at_ms"],
         }
 
+    async def forget_reader_position(self, guide_key: str):
+        return await self._run_io(self._sidecar.request, "reader_positions.forget", {"guide_key": guide_key})
+
     async def get_reader_position(self, guide_key: str):
         position = await self._run_io(
             self._sidecar.request,
