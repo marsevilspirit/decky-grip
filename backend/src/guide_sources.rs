@@ -406,10 +406,13 @@ fn renew_epoch(path: &Path) -> io::Result<[u8; 32]> {
     Ok(Sha256::digest(value.as_bytes()).into())
 }
 
-/// Read the pointer once for a GRIP body/image lookup. A v2 tombstone never
-/// selects the legacy body even if it still exists in the shared directory.
+/// A withdrawn source of either version cannot select a surviving legacy body.
+pub(crate) fn supersedes_legacy_body(record: &Value) -> bool {
+    record["version"] == 2 || record["state"] == "pending"
+}
+
 pub(crate) fn edition_record(cache: &Path, id: &str) -> io::Result<Option<Value>> {
-    Ok(current_record(cache, id)?.filter(|r| r["version"] == 2))
+    Ok(current_record(cache, id)?.filter(supersedes_legacy_body))
 }
 
 pub(crate) fn current_record(cache: &Path, id: &str) -> io::Result<Option<Value>> {
@@ -433,13 +436,16 @@ pub(crate) fn current_record(cache: &Path, id: &str) -> io::Result<Option<Value>
 }
 
 pub(crate) fn reimport_publication_id(cache: &Path, id: &str) -> io::Result<Option<String>> {
-    let Some(record) =
-        current_record(cache, id)?.filter(|r| r["version"] == 2 && r["state"] == "pending")
-    else {
+    let Some(record) = current_record(cache, id)?.filter(|r| r["state"] == "pending") else {
         return Ok(None);
     };
-    let path = cache.with_file_name(DIRECTORY).join(format!("{id}.json"));
-    Ok(floor(&path)?.then(|| record["publicationId"].as_str().unwrap().to_owned()))
+    // current_record rejects every v1 receipt below a persisted v2 floor.
+    let eligible = if record["version"] == 1 {
+        enabled()
+    } else {
+        floor(&cache.with_file_name(DIRECTORY).join(format!("{id}.json")))?
+    };
+    Ok(eligible.then(|| record["publicationId"].as_str().unwrap().to_owned()))
 }
 
 /// Called under the settings lock with a verified current v2 edition.

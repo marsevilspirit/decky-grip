@@ -431,3 +431,6 @@ fn numeric_steam_offline_commit_and_cache_lookup_remain_on_their_existing_protoc
 
 #[path = "link_offline.rs"]
 mod link_offline;
+
+#[path = "v1_relink.rs"]
+mod v1_relink;

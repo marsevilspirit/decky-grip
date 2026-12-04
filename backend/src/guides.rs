@@ -7,7 +7,7 @@ use crate::guide_html::{
     valid_guide_id, valid_resource_id,
 };
 use crate::guide_images::{GuideImageCache, OrphanImages, StagedImages};
-use crate::guide_sources::{Publication, Scope};
+use crate::guide_sources::{Publication, Scope, supersedes_legacy_body};
 use crate::reader_positions::ReaderPositionStore;
 use crate::storage::{
     AtomicReplaceError, FileSignature, KeyLockPool, ReadError, atomic_replace, lock,
@@ -471,7 +471,7 @@ impl GuideReader {
         if (record.is_some() || floor) && !publish {
             return Err(GuideError::cache("已登记指南需要启用来源发布后重新导入"));
         }
-        if stage != Stage::Refresh && (floor || record.as_ref().is_some_and(|r| r["version"] == 2))
+        if stage != Stage::Refresh && (floor || record.as_ref().is_some_and(supersedes_legacy_body))
         {
             return Err(GuideError::cache("请主动重新下载此指南以更新离线图片"));
         }
@@ -579,7 +579,7 @@ impl GuideReader {
                         "已登记指南不可用未启用的写方或普通下载令牌更新",
                     ));
                 }
-                if (floor || previous.as_ref().is_some_and(|r| r["version"] == 2))
+                if (floor || previous.as_ref().is_some_and(supersedes_legacy_body))
                     && candidate.refresh.is_none()
                 {
                     return Err(GuideError::cache("请主动重新下载此指南以更新离线图片"));
