@@ -171,3 +171,57 @@ fn a_bookmark_alone_cannot_keep_an_edition_after_the_last_player_forgets_it() {
         assert_withdrawn(&mut other, root, &prior);
     }
 }
+
+#[test]
+fn relinking_after_a_late_bookmark_does_not_restore_a_revoked_prepare_token() {
+    for version in [1, 2] {
+        let temp = TestDirectory::new();
+        let root = &temp.0;
+        let mut owner = Sidecar::start(root, true);
+        let initial = publish(&mut owner, root, version);
+        let mut reader = Sidecar::start(root, true);
+        associate(&mut reader);
+        let staged = reader.try_stage("Withdrawn route", false, true);
+        assert_eq!(staged["ok"], true, "{staged}");
+
+        assert_eq!(
+            forget(&mut owner, LINKED)["result"],
+            json!({"removed":true})
+        );
+        assert_eq!(save(&mut owner, LINKED, 22.0)["ok"], true);
+        associate(&mut owner);
+        let rejected = reader.commit(staged["result"]["token"].clone(), LINKED);
+        assert_eq!(rejected["ok"], false, "{rejected}");
+        assert_eq!(
+            document(&marker(root))["publicationId"],
+            initial["publicationId"]
+        );
+        assert_eq!(document(&marker(root))["appIds"], json!([OWNER]));
+        assert_offline(&mut reader, LINKED);
+    }
+}
+
+#[test]
+fn the_remaining_linked_game_can_republish_without_signing_a_recreated_owner_bookmark() {
+    for version in [1, 2] {
+        let temp = TestDirectory::new();
+        let root = &temp.0;
+        let mut owner = Sidecar::start(root, true);
+        publish(&mut owner, root, version);
+        let mut reader = Sidecar::start(root, true);
+        associate(&mut reader);
+        assert_eq!(forget(&mut owner, OWNER)["result"], json!({"removed":true}));
+        assert_eq!(save(&mut owner, OWNER, 12.5)["ok"], true);
+        let staged = reader.try_stage("Updated by B", false, true);
+        assert_eq!(staged["ok"], true, "{staged}");
+        let committed = reader.commit(staged["result"]["token"].clone(), LINKED);
+        assert_eq!(committed["ok"], true, "{committed}");
+        let record = document(&marker(root));
+        assert_eq!(record["state"], "ready");
+        assert_eq!(record["appIds"], json!([LINKED]));
+        assert_eq!(
+            query(&mut reader, "guides.get_cached")["title"],
+            "Updated by B"
+        );
+    }
+}
