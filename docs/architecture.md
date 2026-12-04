@@ -53,6 +53,33 @@ Keep these invariants when moving code:
 - Public RPC signatures, cache schemas and hardware hotkeys are unchanged by
   this refactor. Validation is local; no device deployment is implied.
 
+### Optional Heybox publication record
+
+A sidecar started with `GRIP_GUIDE_SOURCES_V1=1` enrolls each successfully staged
+Heybox import in `guide-sources-v1/<guideId>.json` under the settings directory.
+The default installation creates no records. First enrollment writes `pending`.
+Each stage captures the current `publicationId`. A delayed commit must still
+match it, including after another sidecar publishes, removes or clears the guide.
+The user can retry by preparing the guide again.
+
+Both states contain `version: 1`, `guideId`, and a fresh 32-character lowercase
+hex `publicationId`. A commit checks the offline images and manifest size, then writes a new
+`pending` immediately before installing the body. Failure of these checks
+preserves the previous publication. Only after the game association is
+saved does it publish `ready` with `appId`, `bodySha256` and `images` (offline
+image filename to SHA-256). The hashes cover the exact installed JSON bytes,
+including its final newline, and the bytes validated for each pinned image.
+The record fits in 64 KiB and uses an fsynced temporary file and atomic rename.
+A final directory-sync failure attempts to revoke the visible result. Failure
+of the revocation as well leaves the on-disk outcome uncertain.
+
+A generic commit, removal, guide or image cache clear, or repair that resets
+damaged associations revokes enrolled records before changing the cache.
+Disabling enrollment retains this protection. Current game membership and the
+actual inputs used for indexing still require consumer checks. Each successful commit signs a new publication, even for the same article.
+The cached JSON includes the capture timestamp. An older sidecar, direct filesystem writes and
+independent image eviction or reclamation do not all participate in this protocol.
+
 ## Confirmed on-device behavior
 
 Read-only CEF inspection on 2026-08-24 used Decky Loader `v3.2.8-pre1`.

@@ -913,3 +913,6 @@ fn broken_stdout_terminates_even_while_stdin_stays_open() {
     assert!(!status.success());
     assert!(!positions_path.exists());
 }
+
+#[path = "protocol/source_publication.rs"]
+mod source_publication;

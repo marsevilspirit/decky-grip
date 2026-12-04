@@ -1,0 +1,228 @@
+use super::common::TestDirectory;
+use super::send_and_read_response;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs::{self, OpenOptions};
+use std::io::BufReader;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const ID: &str = "heybox-123456789012";
+const URL: &str = "https://imgheybox.max-c.com/web/bbs/a.png";
+
+struct Sidecar {
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    child: Child,
+}
+
+impl Sidecar {
+    fn start(root: &Path, opt_in: bool) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_grip-sidecar"))
+            .arg(root.join("positions.json"))
+            .env("GRIP_GUIDE_SOURCES_V1", if opt_in { "1" } else { "0" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            child,
+        }
+    }
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        send_and_read_response(
+            &mut self.input,
+            &mut self.output,
+            &json!({"id":1,"method":method,"params":params}),
+        )
+    }
+    fn stage(&mut self, title: &str, image: bool) -> Value {
+        let html = if image {
+            format!("<p>Route</p><img src='{URL}'>")
+        } else {
+            "<p>Route</p>".into()
+        };
+        let guide = json!({"guideId":ID,"title":title,"author":"Author","sourceUrl":"https://www.xiaoheihe.cn/app/bbs/link/123456789012","sections":[{"id":"1","title":"Route","html":html}],"imageUrls":if image { vec![URL] } else { vec![] }});
+        let staged = self.call("guides.prepare_import", json!({"guide":guide}));
+        assert_eq!(staged["ok"], true, "{staged}");
+        staged["result"]["token"].clone()
+    }
+    fn commit(&mut self, token: Value, app: &str) -> Value {
+        self.call(
+            "guides.commit_import",
+            json!({"guide_id":ID,"token":token,"app_id":app}),
+        )
+    }
+}
+
+impl Drop for Sidecar {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn marker(root: &Path) -> PathBuf {
+    root.join("guide-sources-v1").join(format!("{ID}.json"))
+}
+fn document(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+fn sha(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[test]
+fn signed_import_waits_for_association_and_hashes_the_installed_body_and_pinned_image() {
+    let temp = TestDirectory::new();
+    let root = &temp.0;
+    let receipt = marker(root);
+    let body = root.join("guides").join(format!("{ID}.json"));
+    let mut old = Sidecar::start(root, false);
+    let previous = old.stage("Old", false);
+    assert_eq!(old.commit(previous, "7")["ok"], true);
+    assert!(!receipt.exists());
+
+    let mut writer = Sidecar::start(root, true);
+    let token = writer.stage("New", true);
+    let initial = document(&receipt);
+    assert_eq!(initial["state"], "pending");
+    let filename = format!("offline-{}.png", sha(URL.as_bytes()));
+    let image = include!("../fixtures/static_png.rs");
+    let images = root.join("images");
+    fs::create_dir_all(&images).unwrap();
+    fs::write(images.join(&filename), image).unwrap();
+    // The ordinary public download RPC accepts an already downloaded image without any network.
+    assert_eq!(
+        writer.call("images.download", json!({"url":URL}))["ok"],
+        true
+    );
+
+    let association = OpenOptions::new()
+        .read(true)
+        .open(root.join("reader_positions.json.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(association.as_raw_fd(), libc::LOCK_EX) },
+        0
+    );
+    let job = std::thread::spawn(move || writer.commit(token, "9"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while document(&body)["title"] != "New" {
+        assert!(Instant::now() < deadline, "timed out waiting for new body");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let in_progress = document(&receipt);
+    assert_eq!(in_progress["state"], "pending");
+    assert_ne!(in_progress["publicationId"], initial["publicationId"]);
+    assert!(
+        !document(&root.join("reader_positions.json"))["positions"]
+            .as_object()
+            .unwrap()
+            .contains_key(&format!("9:{ID}"))
+    );
+    drop(association);
+    assert_eq!(job.join().unwrap()["ok"], true);
+    let published = document(&receipt);
+    assert_eq!(published["guideId"], ID);
+    assert_eq!(published["appId"], "9");
+    assert_eq!(published["state"], "ready");
+    assert_ne!(published["publicationId"], in_progress["publicationId"]);
+    assert_eq!(published["bodySha256"], sha(&fs::read(&body).unwrap()));
+    assert_eq!(published["images"], json!({(&filename):sha(&image)}));
+    assert!(
+        document(&root.join("reader_positions.json"))["positions"]
+            .as_object()
+            .unwrap()
+            .contains_key(&format!("9:{ID}"))
+    );
+
+    assert_eq!(old.call("images.clear", json!({}))["ok"], true);
+    assert!(!images.join(filename).exists());
+    assert_eq!(document(&receipt)["state"], "pending");
+    let token = old.stage("ordinary", false);
+    assert_eq!(old.commit(token, "4")["ok"], true);
+    assert_eq!(document(&receipt)["state"], "pending");
+}
+
+#[test]
+fn stale_import_cannot_overwrite_a_new_commit_or_revive_after_removal_or_clear() {
+    for operation in ["commit", "guides.remove_offline", "guides.clear"] {
+        let temp = TestDirectory::new();
+        let root = &temp.0;
+        let mut a = Sidecar::start(root, true);
+        let mut b = Sidecar::start(root, true);
+        let stale = a.stage("Stale", false);
+        let initial = fs::read(marker(root)).unwrap();
+        let body = root.join("guides").join(format!("{ID}.json"));
+        match operation {
+            "commit" => {
+                let newer = b.stage("Winner", false);
+                assert_eq!(b.commit(newer, "12")["ok"], true);
+            }
+            "guides.clear" => assert_eq!(b.call(operation, json!({}))["ok"], true),
+            _ => assert_eq!(b.call(operation, json!({"guide_id":ID}))["ok"], true),
+        }
+        let expected = fs::read(marker(root)).unwrap();
+        assert_ne!(expected, initial);
+        let expected_body = fs::read(&body).ok();
+        let rejected = a.commit(stale, "11");
+        assert_eq!(rejected["ok"], false, "{operation}: {rejected}");
+        assert_eq!(fs::read(marker(root)).unwrap(), expected);
+        assert_eq!(fs::read(body).ok(), expected_body);
+        let retry = a.stage("New attempt", false);
+        assert_eq!(a.commit(retry, "11")["ok"], true);
+        assert_eq!(document(&marker(root))["appId"], "11");
+    }
+}
+
+#[test]
+fn failed_candidate_image_check_preserves_an_existing_ready_and_its_body() {
+    let temp = TestDirectory::new();
+    let root = &temp.0;
+    let mut sidecar = Sidecar::start(root, true);
+    let good = sidecar.stage("Good", false);
+    assert_eq!(sidecar.commit(good, "17")["ok"], true);
+    let old = document(&marker(root));
+    let body = root.join("guides").join(format!("{ID}.json"));
+    let old_bytes = fs::read(&body).unwrap();
+    let missing = sidecar.stage("Missing image", true);
+    assert_eq!(sidecar.commit(missing.clone(), "17")["ok"], false);
+    assert_eq!(document(&marker(root)), old);
+    assert_eq!(fs::read(body).unwrap(), old_bytes);
+    assert_eq!(sidecar.commit(missing, "17")["ok"], false);
+    assert_eq!(document(&marker(root)), old);
+    let retry = sidecar.stage("Recovered", false);
+    assert_eq!(sidecar.commit(retry, "17")["ok"], true);
+    assert_eq!(document(&marker(root))["state"], "ready");
+}
+
+#[test]
+fn association_failure_after_body_install_keeps_the_new_body_pending() {
+    let temp = TestDirectory::new();
+    let root = &temp.0;
+    let mut writer = Sidecar::start(root, true);
+    let first = writer.stage("Existing", false);
+    assert_eq!(writer.commit(first, "17")["ok"], true);
+    let ready = document(&marker(root));
+    // A valid position at the largest public timestamp passes the preflight
+    // read, then the required monotonic timestamp cannot be incremented.
+    let path = root.join("reader_positions.json");
+    let mut positions = document(&path);
+    positions["positions"][format!("17:{ID}")]["updated_at_ms"] = json!(9_007_199_254_740_991_u64);
+    fs::write(&path, serde_json::to_vec(&positions).unwrap()).unwrap();
+    let next = writer.stage("Installed", false);
+    assert_eq!(writer.commit(next, "18")["ok"], false);
+    assert_eq!(
+        document(&root.join("guides").join(format!("{ID}.json")))["title"],
+        "Installed"
+    );
+    let pending = document(&marker(root));
+    assert_eq!(pending["state"], "pending");
+    assert_ne!(pending["publicationId"], ready["publicationId"]);
+    assert_eq!(document(&path), positions);
+}

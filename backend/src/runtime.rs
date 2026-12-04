@@ -310,16 +310,9 @@ fn dispatch_general(
                 // Reject invalid/corrupt association storage before publishing. The
                 // final touch reads again under flock, preserving concurrent scrolls.
                 reader_store.get(&guide_key)?;
-                let guide = guides
-                    .commit(guide_id, token, images)
-                    .map_err(RequestError::Guide)?;
-                reader_store.touch(&guide_key).map_err(|error| {
-                    RequestError::Guide(GuideError::cache(format!(
-                        "图文已保存，但游戏关联记录保存失败，请重试导入：{}",
-                        error.message()
-                    )))
-                })?;
-                Ok(guide)
+                guides
+                    .commit_with_association(guide_id, token, images, Some((app_id, reader_store)))
+                    .map_err(RequestError::Guide)
             } else if method == "guides.commit" {
                 guides
                     .commit(guide_id, token, images)
@@ -447,6 +440,7 @@ fn dispatch_general(
         }
         "images.clear" => {
             empty_params(params)?;
+            let _scope = guides.revoke_publications().map_err(RequestError::Guide)?;
             Ok(images.clear())
         }
         "images.set_limit" => {

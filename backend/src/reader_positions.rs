@@ -329,11 +329,16 @@ impl ReaderPositionStore {
         ) {
             return Ok(json!({"backup": null, "repaired": false}));
         }
+        let scope = crate::guide_sources::Scope::lock(&self.path, true)
+            .map_err(|_| StoreError::Storage("could not lock guide publications"))?;
         let _lock = acquire_store_lock(&self.path)
             .map_err(|_| StoreError::Storage("could not lock reader_positions.json"))?;
         if self.read_document().is_ok() {
             return Ok(json!({"backup": null, "repaired": false}));
         }
+        scope
+            .revoke_all()
+            .map_err(|_| StoreError::Storage("could not revoke guide publications"))?;
         let backup = backup_corrupt_file(&self.path)
             .map_err(|_| StoreError::Storage("could not back up corrupt reader_positions.json"))?;
         self.write_atomic(&ReaderDocument::default())?;

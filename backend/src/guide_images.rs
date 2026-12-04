@@ -6,7 +6,7 @@ use base64::Engine as _;
 use image::{AnimationDecoder, ImageDecoder, ImageFormat, ImageReader, Limits};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, FileTimes, OpenOptions};
@@ -233,18 +233,49 @@ impl GuideImageCache {
         Ok(self.is_downloaded_locked(&url))
     }
 
-    /// Keep checked images on disk until the caller publishes the corresponding body.
+    /// Keep checked images on disk until publication. Only enrolled imports
+    /// need the digest of each validated file.
     pub(crate) fn downloaded_guard(
         &self,
-        urls: &std::collections::HashSet<String>,
-    ) -> Result<MutexGuard<'_, ()>, ImageError> {
+        urls: &HashSet<String>,
+        publish: bool,
+    ) -> Result<(MutexGuard<'_, ()>, BTreeMap<String, String>), ImageError> {
         let guard = lock(&self.disk_lock);
+        let mut manifest = BTreeMap::new();
         for url in urls {
-            if !self.is_downloaded_locked(&canonical_image_url(url)?) {
+            let url = canonical_image_url(url)?;
+            if publish {
+                let (name, sha) = self
+                    .publication_image(&url)
+                    .ok_or_else(|| ImageError::download("缺少发布所需的离线图片"))?;
+                manifest.insert(name, sha);
+            } else if !self.is_downloaded_locked(&url) {
                 return Err(ImageError::download("图片尚未完整离线，未替换原指南"));
             }
         }
-        Ok(guard)
+        Ok((guard, manifest))
+    }
+
+    fn publication_image(&self, url: &str) -> Option<(String, String)> {
+        if !safe_directory(&self.cache_directory) {
+            return None;
+        }
+        self.candidate_paths(url)
+            .into_iter()
+            .filter(|(_, path)| offline_path(path))
+            .find_map(|(mime, path)| {
+                let (Some(bytes), _) =
+                    read_bounded_regular_file(&path, self.limits.max_image_bytes as u64, None)
+                        .ok()?
+                else {
+                    return None;
+                };
+                let image = self.validate(mime, bytes).ok()?;
+                Some((
+                    path.file_name()?.to_str()?.to_owned(),
+                    format!("{:x}", Sha256::digest(&image.body)),
+                ))
+            })
     }
 
     fn is_downloaded_locked(&self, url: &str) -> bool {
