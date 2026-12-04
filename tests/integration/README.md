@@ -139,5 +139,6 @@ GRIP_LIBTEST=$(lib_test "$GRIP_REPO" "$WORK/grip-build") \
 The quota tests download four 6 MiB PNG files, set a 64 MiB disk limit, migrate
 a legacy guide, then refresh it again. They cover the next refresh in the same
 process and after restart. Separate cases exercise another guide sharing the
-same URL, another process holding an unfinished download, loss of both
-processes, a failed HTTP response, and cancellation before publication.
+same URL, another process holding an unfinished download, loss of the
+downloader with a live or restarted writer, a failed HTTP response, and
+cancellation before publication.

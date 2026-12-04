@@ -148,7 +148,7 @@ exec """ + shlex.quote(os.environ["GRIP_LIBTEST"]) + ' "$@"\n')
         with self.peer() as cold:
             self.check_offline(cold, OTHER, "Downloading", URLS[:1], EAST[1][:1])
 
-    def test_cold_start_reclaims_after_current_writer_and_pending_peer_exit(self):
+    def interrupted_download(self, restart_writer):
         self.origin.pixels = tuple(padded(p) for p in EAST[1])
         self.legacy(True, QUOTA_URLS)
         with self.peer(False) as other, self.peer() as writer:
@@ -156,12 +156,22 @@ exec """ + shlex.quote(os.environ["GRIP_LIBTEST"]) + ' "$@"\n')
             for url in QUOTA_URLS:
                 self.assertTrue(other.call("images.download", url=url))
             publish(writer, GUIDE, "Second", QUOTA_URLS, fresh=True)
-            writer.crash()
             other.crash()
+            if restart_writer:
+                writer.crash()
+            else:
+                publish(writer, GUIDE, "Third", QUOTA_URLS, fresh=True)
         with self.peer() as cold:
             self.assertEqual(cold.call("guides.download_status", guide_id=OTHER)["state"], "missing")
-            publish(cold, GUIDE, "Third", QUOTA_URLS, fresh=True)
+            if restart_writer:
+                publish(cold, GUIDE, "Third", QUOTA_URLS, fresh=True)
             self.check_offline(cold, GUIDE, "Third", QUOTA_URLS)
+
+    def test_cold_start_reclaims_after_current_writer_and_pending_peer_exit(self):
+        self.interrupted_download(True)
+
+    def test_next_refresh_recovers_after_only_the_pending_peer_exits(self):
+        self.interrupted_download(False)
 
     def test_http_failure_and_discard_before_switch_preserve_old_legacy_images(self):
         self.legacy(True, URLS)
