@@ -138,8 +138,13 @@ impl Publication {
             .apps
             .retain(|owner| owner != app && still_linked(owner));
         if record["state"] == "pending" {
-            if row_exists || had_reader {
-                pending(path, id, version)?;
+            if readers.apps.is_empty() {
+                if row_exists || had_reader {
+                    pending(path, id, version)?;
+                }
+            } else if had_reader {
+                // Other games confirmed this ticket; revoke only this game's claim.
+                readers.save(path)?;
             }
             return Ok(());
         }
