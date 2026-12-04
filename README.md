@@ -434,7 +434,9 @@ new image requires a normal guide update. The command reports
 the same edition. When a base is stale or a game link has been removed, check
 the current receipt and review your edit before trying again. If the process
 stops during the final switch, the receipt identifies the complete edition
-currently available. Disabling the publisher also disables this write command;
+currently available. If a subsequent import reports a full image cache, restart
+the GRIP backend so its normal recovery can reclaim an unfinished edition.
+Disabling the publisher also disables this write command;
 the previous edition stays available for offline reading.
 
 Downloads and reader updates first stage a candidate body (up to 32 MiB of
