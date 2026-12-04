@@ -451,6 +451,13 @@ downloads protect their shared images. Before a new download, orphaned pins from
 older versions or a stopped backend become ordinary retry cache as well. These
 checks run on download lifecycle changes, not when opening the reader.
 
+When two games share a published Heybox guide, linking the existing offline
+copy keeps its text and images available to the second game after the first
+game is unlinked. The second game keeps its reading position. Decky AI uses
+the games authorized by the last publication. If the last signed game
+unlinks, a player can still read the linked copy in GRIP and explicitly
+refresh and prepare it for Decky AI.
+
 Images live under the guide cache's `images/` directory. Each image is limited
 to 8 MiB and a validated 8192-pixel / 16-megapixel canvas, and the Rust memory
 LRU to 24 MiB. The disk quota defaults to 128 MiB and can be set from 64 MiB to
