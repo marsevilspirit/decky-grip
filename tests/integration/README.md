@@ -124,7 +124,6 @@ Rust Host result.
   bookmarks must survive a host restart and neither query may trigger
   automatic preparation.
 
-
 ## GRIP image quota on migration
 
 Use the GRIP library test executable from `lib_test` above and the Decky AI
