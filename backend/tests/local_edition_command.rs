@@ -4,13 +4,12 @@ use common::TestDirectory;
 use grip_sidecar::guides::GuideReader;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
 
 const GUIDE: &str = "heybox-0123456789ab";
 const BASE: &str = "0123456789abcdef0123456789abcdef";
@@ -46,6 +45,7 @@ impl Fixture {
         // A pre-existing v2 installation with two different saved reader positions.
         let directory = TestDirectory::new();
         let root = &directory.0;
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
         let scope = root.join("guide-sources-v1");
         let edition = root.join("guide-editions-v2").join(GUIDE).join(BASE);
         fs::create_dir_all(edition.join("images")).unwrap();
@@ -130,8 +130,35 @@ impl Fixture {
         self.assert_edition(BASE, &body("East"));
     }
 
-    fn command(&self, app: &str, base: &str) -> Command {
+    fn sidecar(&self) -> Command {
+        let root = &self.directory.0;
         let mut command = Command::new(env!("CARGO_BIN_EXE_grip-sidecar"));
+        command.env_clear().current_dir(root);
+        for (key, name) in [
+            ("HOME", "home"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_RUNTIME_DIR", "run"),
+            ("XDG_CONFIG_DIRS", "system-config"),
+            ("XDG_DATA_DIRS", "system-data"),
+            ("TMPDIR", "tmp"),
+        ] {
+            let private = root.join(name);
+            fs::create_dir_all(&private).unwrap();
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+            command.env(key, private);
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn command(&self, app: &str, base: &str) -> Command {
+        let mut command = self.sidecar();
         command
             .arg("guide-import-local")
             .arg(self.directory.0.join("positions.json"))
@@ -142,11 +169,7 @@ impl Fixture {
                 GUIDE,
                 "--expected-publication",
                 base,
-            ])
-            .env_remove("GRIP_GUIDE_SOURCES_V1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            ]);
         command
     }
 
@@ -211,18 +234,36 @@ fn byte_identical_import_and_rejected_inputs_preserve_the_offline_edition() {
     let other_image = String::from_utf8(body("West"))
         .unwrap()
         .replace(URL, "https://imgheybox.max-c.com/new.png");
-    let mut too_big = body("West");
-    too_big.resize(20 * 1024 * 1024 + 1, b' ');
+    let mut other_id: Value = serde_json::from_slice(&body("West")).unwrap();
+    other_id["guideId"] = json!("heybox-76543210fedc");
+    let mut other_source: Value = serde_json::from_slice(&body("West")).unwrap();
+    other_source["sourceUrl"] = json!("https://www.xiaoheihe.cn/app/bbs/link/76543210fedc");
     for (app, base, bytes) in [
         ("999", BASE, body("West")),
         ("123", "f0000000000000000000000000000001", body("West")),
         ("456", BASE, other_image.into_bytes()),
-        ("123", BASE, too_big),
+        ("123", BASE, serde_json::to_vec(&other_id).unwrap()),
+        ("456", BASE, serde_json::to_vec(&other_source).unwrap()),
         ("123", BASE, b"{".to_vec()),
     ] {
         assert!(!f.import(app, base, &bytes).status.success());
         f.assert_original();
     }
+}
+
+#[test]
+fn stdin_accepts_twenty_mib_and_rejects_one_byte_more() {
+    let f = Fixture::published();
+    let mut bytes = body("West");
+    bytes.resize(20 * 1024 * 1024 + 1, b' ');
+    let refused = f.import("123", BASE, &bytes);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("20 MiB"));
+    f.assert_original();
+    bytes.pop();
+    let accepted = result(&f.import("123", BASE, &bytes));
+    assert_eq!(accepted["changed"], true);
+    f.assert_edition(accepted["publicationId"].as_str().unwrap(), &bytes);
 }
 
 #[test]
@@ -325,112 +366,5 @@ fn failed_local_file_install_keeps_the_previous_publication_available_to_a_later
 }
 
 #[cfg(target_os = "linux")]
-mod process_races {
-    use super::*;
-    use std::os::unix::fs::MetadataExt;
-
-    fn wait_until(mut ready: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !ready() {
-            assert!(
-                Instant::now() < deadline,
-                "child did not reach the requested I/O boundary"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn lock_scope(f: &Fixture) -> File {
-        let scope = File::open(&f.directory.0).unwrap();
-        assert_eq!(unsafe { libc::flock(scope.as_raw_fd(), libc::LOCK_EX) }, 0);
-        scope
-    }
-
-    fn wait_for_flock(scope: &File, child: &mut Child) {
-        let pid = child.id().to_string();
-        let inode = format!(":{}", scope.metadata().unwrap().ino());
-        wait_until(|| {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "writer exited before acquiring the settings lock"
-            );
-            fs::read_to_string("/proc/locks")
-                .unwrap()
-                .lines()
-                .any(|line| {
-                    line.contains("-> FLOCK")
-                        && line.split_whitespace().any(|s| s == pid)
-                        && line.split_whitespace().any(|s| s.ends_with(&inode))
-                })
-        });
-    }
-
-    fn terminate(child: &mut Child) {
-        assert_eq!(unsafe { libc::kill(child.id() as _, libc::SIGTERM) }, 0);
-        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
-    }
-
-    #[test]
-    fn cancelling_before_stdin_eof_or_while_waiting_for_the_writer_lock_preserves_a() {
-        let f = Fixture::published();
-        let mut streaming = f.enabled_command("123", BASE).spawn().unwrap();
-        let mut input = streaming.stdin.take().unwrap();
-        input.write_all(&body("West")).unwrap();
-        wait_until(|| {
-            assert!(streaming.try_wait().unwrap().is_none());
-            let mut unread: libc::c_int = -1;
-            assert_eq!(
-                unsafe { libc::ioctl(input.as_raw_fd(), libc::FIONREAD, &mut unread) },
-                0
-            );
-            unread == 0
-        });
-        terminate(&mut streaming);
-        drop(input);
-        f.assert_original();
-
-        let scope = lock_scope(&f);
-        let mut waiting = f.send("123", BASE, &body("West"));
-        wait_for_flock(&scope, &mut waiting);
-        terminate(&mut waiting);
-        drop(scope);
-        f.assert_original();
-    }
-
-    #[test]
-    fn only_one_waiting_writer_can_replace_the_same_generation() {
-        let f = Fixture::published();
-        let scope = lock_scope(&f);
-        let mut west = f.send("123", BASE, &body("West"));
-        let mut north = f.send("456", BASE, &body("North"));
-        wait_for_flock(&scope, &mut west);
-        wait_for_flock(&scope, &mut north);
-        drop(scope);
-        let west = west.wait_with_output().unwrap();
-        let north = north.wait_with_output().unwrap();
-        assert_ne!(west.status.success(), north.status.success());
-        let (winner, route) = if west.status.success() {
-            (west, "West")
-        } else {
-            (north, "North")
-        };
-        let winner = result(&winner);
-        assert_eq!(winner["changed"], true);
-        let id = winner["publicationId"].as_str().unwrap();
-        assert_ne!(id, BASE);
-        f.assert_edition(id, &body(route));
-        assert!(!f.import("456", BASE, &body("East")).status.success());
-        f.assert_edition(id, &body(route));
-
-        let restored = result(&f.import("456", id, &body("East")));
-        let restored_id = restored["publicationId"].as_str().unwrap();
-        assert_eq!(restored["changed"], true);
-        assert_ne!(restored_id, id);
-        assert_ne!(restored_id, BASE);
-        assert!(!f.import("123", BASE, &body("South")).status.success());
-        let identical = result(&f.import("123", restored_id, &body("East")));
-        assert_eq!(identical["changed"], false);
-        assert_eq!(identical["publicationId"], restored_id);
-        f.assert_edition(restored_id, &body("East"));
-    }
-}
+#[path = "local_edition_command/process_races.rs"]
+mod process_races;
