@@ -544,8 +544,8 @@ export function GuideReaderPage({
     setLoadWarning(null);
     setSaveError(null);
     setRestoreWarning(null);
-    cache
-      .load(identity, { forceRefresh })
+    const opening = cache.load(identity, { forceRefresh });
+    opening
       .then((snapshot) => {
         if (!canceled) {
           let displaySnapshot = retainGuideForStaleRefresh(
@@ -635,6 +635,7 @@ export function GuideReaderPage({
 
     return () => {
       canceled = true;
+      cache.invalidateOpen(identity, opening);
     };
   }, [
     cache,

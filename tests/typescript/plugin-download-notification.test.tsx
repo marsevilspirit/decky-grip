@@ -36,6 +36,7 @@ const steam = vi.hoisted(() => ({
     get_positions: vi.fn(),
     get_guide_library: vi.fn(),
     get_guide_download_status: vi.fn(),
+    get_guide_publication: vi.fn(),
     link_offline_guide: vi.fn(),
     get_cached_guide: vi.fn(),
     get_guide: vi.fn(),
@@ -152,7 +153,7 @@ vi.mock("../../src/components/GuideDownloadButton", () => ({
 vi.mock("../../src/components/GuideReaderPage", () => ({
   GuideReaderPage: (props: GuideReaderPageProps) => {
     steam.readerProps = props;
-    return null;
+    return createElement("article", { "aria-label": "测试阅读器" });
   },
 }));
 vi.mock("../../src/components/GripPanel", () => ({ GripPanel: () => null }));
@@ -310,6 +311,146 @@ describe("plugin download completion notification", () => {
     steam.pathname = path;
     for (const listener of [...steam.routeListeners]) listener();
   };
+  it("records panel access when the mounted route joins the same warm publication check", async () => {
+    const target = { appId: identity.appId, guideId: "heybox-249c72219fed" };
+    const publicationId = "a".repeat(32);
+    const installed = { ...guide, guideId: target.guideId, publicationId };
+    steam.backend.get_cached_guide.mockResolvedValue(installed);
+    steam.backend.get_guide_publication.mockResolvedValue(publicationId);
+    // Seed the plugin's actual session cache before this open.
+    await reader().cache.load(target);
+    steam.runningAppId = target.appId;
+    status.rememberGuide(target);
+    const remember = vi.spyOn(status, "rememberGuide");
+    const check = deferred<string>();
+    steam.backend.get_guide_publication
+      .mockClear()
+      .mockReturnValue(check.promise);
+    steam.backend.get_cached_guide.mockClear();
+    steam.navigate.mockImplementation(navigate);
+
+    await act(async () => {
+      await panel().openReader();
+    });
+    const page = steam.readerProps!;
+    expect(page.identity).toEqual(target);
+    expect(steam.backend.get_guide_publication).toHaveBeenCalledWith(
+      target.guideId,
+      target.appId,
+    );
+    const display = page.cache.load(page.identity!);
+    expect(remember).not.toHaveBeenCalled();
+    expect(steam.backend.save_reader_position).not.toHaveBeenCalled();
+    check.resolve(publicationId);
+    expect((await display).guide).toBe(installed);
+    // Drain the real queued access write before counting it.
+    await act(async () => {});
+    expect({
+      versionChecks: steam.backend.get_guide_publication.mock.calls.length,
+      recent: remember.mock.calls,
+      saved: steam.backend.save_reader_position.mock.calls,
+    }).toEqual({
+      versionChecks: 1,
+      recent: [[target]],
+      saved: [
+        [
+          `${target.appId}:${target.guideId}`,
+          position.scrollTop,
+          position.sectionId,
+          position.anchorText,
+          position.anchorOffset,
+        ],
+      ],
+    });
+    expect(steam.backend.get_cached_guide).not.toHaveBeenCalled();
+    expectNoDownload();
+  });
+
+  it("remounts the visible Heybox reader when the player explicitly reopens its unchanged path", async () => {
+    const target = { appId: identity.appId, guideId: "heybox-249c72219fed" };
+    const path = `/decky-grip/reader/${target.appId}/${target.guideId}`;
+    steam.pathname = path;
+    steam.runningAppId = target.appId;
+    status.rememberGuide(target);
+    steam.navigate.mockImplementation(navigate);
+    const current = reader();
+    const mountedPage = routeContainer!.querySelector("article");
+    expect(mountedPage).not.toBeNull();
+    const publicationId = "b".repeat(32);
+    const document = { ...guide, guideId: target.guideId, publicationId };
+    steam.backend.get_cached_guide.mockResolvedValue(document);
+    steam.backend.get_guide_publication.mockResolvedValue(publicationId);
+    await current.cache.load(target);
+    const recheck = deferred<string>();
+    steam.backend.get_guide_publication
+      .mockClear()
+      .mockReturnValue(recheck.promise);
+
+    await act(async () => {
+      await panel().openReader();
+    });
+    expect(steam.pathname).toBe(path);
+    expect(steam.readerProps?.identity).toEqual(target);
+    expect(mountedPage!.isConnected).toBe(false);
+    expect(routeContainer!.querySelector("article")).not.toBeNull();
+    recheck.resolve(publicationId);
+    await vi.waitFor(() =>
+      expect(steam.backend.save_reader_position).toHaveBeenCalledOnce(),
+    );
+    expect(steam.backend.get_guide_publication).toHaveBeenCalledExactlyOnceWith(
+      target.guideId,
+      target.appId,
+    );
+  });
+
+  it.each(["before Back", "after Back"])(
+    "drops a pre-mount panel reply that arrives %s after Steam left the route",
+    async (arrival) => {
+      const target = { appId: identity.appId, guideId: "heybox-249c72219fed" };
+      const path = `/decky-grip/reader/${target.appId}/${target.guideId}`;
+      const prior = {
+        ...guide,
+        guideId: target.guideId,
+        publicationId: "a".repeat(32),
+      };
+      const latest = { ...prior, title: "新版", publicationId: "b".repeat(32) };
+      steam.backend.get_cached_guide.mockResolvedValue(prior);
+      steam.backend.get_guide_publication.mockResolvedValue(
+        prior.publicationId,
+      );
+      await reader().cache.load(target);
+      await act(async () => routeRoot!.unmount());
+      routeRoot = null;
+      steam.runningAppId = target.appId;
+      status.rememberGuide(target);
+      const remember = vi.spyOn(status, "rememberGuide");
+      const late = deferred<string>();
+      steam.backend.get_guide_publication
+        .mockClear()
+        .mockReturnValueOnce(late.promise)
+        .mockResolvedValue(latest.publicationId);
+      steam.backend.get_cached_guide.mockResolvedValue(latest);
+      steam.navigate.mockImplementation(navigate);
+
+      await panel().openReader();
+      expect(steam.backend.get_guide_publication).toHaveBeenCalledOnce();
+      navigate("/library/home");
+      if (arrival === "before Back") {
+        late.resolve(prior.publicationId);
+        await act(async () => {});
+      }
+      navigate(path);
+      const page = reader();
+      expect(page.identity).toEqual(target);
+      const display = page.cache.load(page.identity!);
+      if (arrival === "after Back") late.resolve(prior.publicationId);
+      expect((await display).guide).toBe(latest);
+      expect(remember).not.toHaveBeenCalled();
+      expect(steam.backend.save_reader_position).not.toHaveBeenCalled();
+      expectNoDownload();
+    },
+  );
+
   const openWithMountCheck = async (entryPoint: string) => {
     vi.useFakeTimers();
     steam.runningAppId = identity.appId;

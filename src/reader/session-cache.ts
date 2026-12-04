@@ -97,7 +97,7 @@ function stagedReaderPosition(
  */
 export class ReaderSessionCache {
   private readonly snapshots = new Map<string, ReaderSessionSnapshot>();
-  private readonly opens = new Map<string, object>();
+  private readonly opens = new Map<string, ActiveLoad>();
   private readonly activeLoads = new Map<string, ActiveLoad>();
   private readonly activePreloads = new Map<string, ActivePreload>();
   private readonly stagedHandoffs = new Map<string, StagedHandoff>();
@@ -151,22 +151,35 @@ export class ReaderSessionCache {
     return this.backend.getGuidePublication(identity.guideId, identity.appId);
   }
 
-  private async openHeybox(
+  // A later navigation starts a new observation. An old page may only release its own one.
+  invalidateOpen(
+    identity: GuideIdentity,
+    owner?: Promise<ReaderSessionSnapshot>,
+  ): void {
+    const key = makeGuideKey(identity);
+    if (!owner || this.opens.get(key)?.promise === owner)
+      this.opens.delete(key);
+  }
+
+  private openHeybox(
     identity: GuideIdentity,
     options: ReaderSessionLoadOptions,
   ): Promise<ReaderSessionSnapshot> {
     const key = makeGuideKey(identity);
-    const request = {};
-    this.opens.set(key, request);
+    const forceRefresh = options.forceRefresh ?? false;
+    const active = this.opens.get(key);
+    if (active && (!forceRefresh || active.forceRefresh)) return active.promise;
+
     this.activePreloads.delete(key);
     const currentPublication = async () => {
       const id = await this.publication(identity);
-      if (this.opens.get(key) !== request) throw new Error("打开请求已过期");
+      if (this.opens.get(key)?.promise !== promise)
+        throw new Error("打开请求已过期");
       return id;
     };
-    try {
+    const read = async () => {
       const cached = this.snapshots.get(key);
-      if (cached && !options.forceRefresh) {
+      if (cached && !forceRefresh) {
         const id = await currentPublication();
         const current = this.snapshots.get(key);
         if (current && (current.guide.publicationId ?? null) === id)
@@ -183,9 +196,12 @@ export class ReaderSessionCache {
       )
         throw new Error("指南版本已变化，请重新打开");
       return loaded;
-    } finally {
-      if (this.opens.get(key) === request) this.opens.delete(key);
-    }
+    };
+    const promise = read().finally(() =>
+      this.invalidateOpen(identity, promise),
+    );
+    this.opens.set(key, { forceRefresh, promise });
+    return promise;
   }
 
   private reuseSnapshot(

@@ -6,7 +6,12 @@ import {
   toaster,
 } from "@decky/api";
 import { Router, showModal, staticClasses } from "@decky/ui";
-import { useEffect, useLayoutEffect, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import {
   clearGuideCache,
@@ -115,9 +120,13 @@ export default definePlugin(() => {
   const status = new RuntimeStatusStore(currentRunningAppId() ?? null);
   const readerPerformance = new ReaderPerformanceTracker();
   let mountedReaderKey: string | null = null;
-  let readerMountCheck: { guideKey: string; cancel: () => void } | null = null;
-  const cancelReaderMountCheck = () => {
-    readerMountCheck?.cancel();
+  let reopenMountedReader: (() => void) | null = null;
+  let readerMountCheck: {
+    guideKey: string;
+    cancel: (pageMounted: boolean) => void;
+  } | null = null;
+  const cancelReaderMountCheck = (pageMounted = false) => {
+    readerMountCheck?.cancel(pageMounted);
     readerMountCheck = null;
   };
   const imageCacheControl = new ReaderImageCacheControl();
@@ -389,9 +398,12 @@ export default definePlugin(() => {
       }
       const guideKey = makeGuideKey(identity);
       const readerPath = `/decky-grip/reader/${identity.appId}/${identity.guideId}`;
+      let opening: ReturnType<ReaderSessionCache["load"]> | undefined;
+      let leftBeforeMount = false;
       if (mountedReaderKey !== guideKey) {
         let stopHistory = () => {};
         const timer = setTimeout(() => {
+          if (readerMountCheck !== check) return;
           cancelReaderMountCheck();
           if (
             !mounted ||
@@ -409,22 +421,41 @@ export default definePlugin(() => {
             duration: 8_000,
           });
         }, READER_MOUNT_TIMEOUT_MS);
-        readerMountCheck = {
+        const check = {
           guideKey,
-          cancel: () => {
+          cancel: (pageMounted: boolean) => {
             clearTimeout(timer);
             stopHistory();
+            if (!pageMounted && isHeyboxGuideId(identity.guideId)) {
+              leftBeforeMount = true;
+              if (opening) readerCache.invalidateOpen(identity, opening);
+            }
           },
         };
+        readerMountCheck = check;
         stopHistory = mainWindow.History.listen(() => {
-          if (currentMainPath() !== readerPath) cancelReaderMountCheck();
+          if (readerMountCheck === check && currentMainPath() !== readerPath)
+            cancelReaderMountCheck();
         });
       }
+      const reopen =
+        isHeyboxGuideId(identity.guideId) &&
+        mountedReaderKey === guideKey &&
+        currentMainPath() === readerPath
+          ? reopenMountedReader
+          : null;
+      readerCache.invalidateOpen(identity);
       navigateMainWindow(mainWindow, readerPath, true);
-      void readerCache
-        .load(identity)
+      if (leftBeforeMount) return;
+      reopen?.();
+      opening = readerCache.load(identity);
+      void opening
         .then((snapshot) => {
-          if (!mounted || openGeneration !== readerOpenGeneration) {
+          if (
+            leftBeforeMount ||
+            !mounted ||
+            openGeneration !== readerOpenGeneration
+          ) {
             if (mounted && performanceTrace) {
               readerPerformance.fail(
                 performanceTrace,
@@ -450,7 +481,11 @@ export default definePlugin(() => {
           }
         })
         .catch((error: unknown) => {
-          if (!mounted || openGeneration !== readerOpenGeneration) {
+          if (
+            leftBeforeMount ||
+            !mounted ||
+            openGeneration !== readerOpenGeneration
+          ) {
             if (mounted && performanceTrace) {
               readerPerformance.fail(
                 performanceTrace,
@@ -712,6 +747,7 @@ export default definePlugin(() => {
     const path = useSyncExternalStore(subscribeMainPath, currentMainPath);
     const identity = readerRouteIdentity(path);
     const guideKey = identity ? makeGuideKey(identity) : null;
+    const [openRevision, setOpenRevision] = useState(0);
     const downloadRevision = useSyncExternalStore(
       status.subscribe,
       () => status.getSnapshot().downloadRevision,
@@ -720,11 +756,19 @@ export default definePlugin(() => {
     useEffect(() => guideAi.connect(window), []);
     useLayoutEffect(() => {
       mountedReaderKey = guideKey;
-      if (readerMountCheck?.guideKey === guideKey) cancelReaderMountCheck();
+      const generationAtMount = readerOpenGeneration;
+      const reopen = () => setOpenRevision((current) => current + 1);
+      reopenMountedReader = reopen;
+      if (readerMountCheck?.guideKey === guideKey) cancelReaderMountCheck(true);
       return () => {
-        if (mountedReaderKey === guideKey) mountedReaderKey = null;
+        if (reopenMountedReader === reopen) {
+          if (identity && generationAtMount === readerOpenGeneration)
+            readerCache.invalidateOpen(identity);
+          mountedReaderKey = null;
+          reopenMountedReader = null;
+        }
       };
-    }, [guideKey]);
+    }, [guideKey, openRevision]);
     return (
       <GuideReaderPage
         identity={identity}
@@ -734,7 +778,7 @@ export default definePlugin(() => {
         downloadRevision={downloadRevision}
         imageHydrator={imageHydrator}
         imageCacheControl={imageCacheControl}
-        key={guideKey ?? "invalid-route"}
+        key={`${guideKey ?? "invalid-route"}:${openRevision}`}
         loadGuideLibrary={getGuideLibrary}
         onClose={closeReader}
         onRepairPositions={repairPositions}
