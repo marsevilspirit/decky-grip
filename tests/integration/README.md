@@ -123,3 +123,21 @@ Rust Host result.
   This text-only edit retains the two verified source images. Both complete
   bookmarks must survive a host restart and neither query may trigger
   automatic preparation.
+
+
+## GRIP image quota on migration
+
+Use the GRIP library test executable from `lib_test` above and the Decky AI
+fixture checkout. Only GRIP processes and the loopback image origin run.
+
+```bash
+GRIP_LIBTEST=$(lib_test "$GRIP_REPO" "$WORK/grip-build") \
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$AI_REPO/tests/integration" \
+  python3 "$GRIP_REPO/tests/integration/migration_image_quota.py" -v
+```
+
+The quota tests download four 6 MiB PNG files, set a 64 MiB disk limit, migrate
+a legacy guide, then refresh it again. They cover the next refresh in the same
+process and after restart. Separate cases exercise another guide sharing the
+same URL, another process holding an unfinished download, loss of both
+processes, a failed HTTP response, and cancellation before publication.

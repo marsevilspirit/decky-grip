@@ -17,8 +17,10 @@ pub(super) fn refresh_fixture_images(directory: PathBuf) -> GuideImageCache {
         directory,
         move |url, timeout, max_bytes| {
             let file = match url {
-                "https://imgheybox.max-c.com/synthetic.png" => "synthetic.png",
-                "https://imgheybox.max-c.com/second.png" => "second.png",
+                "https://imgheybox.max-c.com/synthetic.png"
+                | "https://imgheybox.max-c.com/third.png" => "synthetic.png",
+                "https://imgheybox.max-c.com/second.png"
+                | "https://imgheybox.max-c.com/fourth.png" => "second.png",
                 _ => return Err(ImageError::download("unknown fixture image")),
             };
             let mut response = agent

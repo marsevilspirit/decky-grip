@@ -60,10 +60,11 @@ fn linking_a_complete_offline_guide_survives_restart_and_preserves_each_bookmark
                 .join(document(&marker(root))["publicationId"].as_str().unwrap())
                 .join("body.json");
             let legacy = root.join("guides").join(format!("{ID}.json"));
-            assert_eq!(stats["result"]["files"], 2);
+            assert!(!legacy.exists());
+            assert_eq!(stats["result"]["files"], 1);
             assert_eq!(
                 stats["result"]["bytes"],
-                fs::metadata(edition).unwrap().len() + fs::metadata(legacy).unwrap().len()
+                fs::metadata(edition).unwrap().len()
             );
             assert_eq!(document(&marker(root))["appIds"], json!(["7"]));
             let refresh = cold.try_stage("Next", false, true);
@@ -193,6 +194,8 @@ fn reimport_after_last_forget_requires_current_guide_tombstone_and_keeps_offline
     };
     for id in [ID, OTHER] {
         force_import(&mut client, id, "7");
+        let path = root.join("guides").join(format!("{id}.json"));
+        let previous_body = fs::read(&path).unwrap();
         force_import(&mut client, id, "7");
         assert_eq!(
             client.call(
@@ -201,6 +204,8 @@ fn reimport_after_last_forget_requires_current_guide_tombstone_and_keeps_offline
             )["result"]["removed"],
             true
         );
+        // An upgrade or interrupted cleanup can leave a legacy body beneath a tombstone.
+        fs::write(path, previous_body).unwrap();
     }
     let pending = status(&mut client, ID);
     let old = &pending["reimportPublicationId"];
@@ -212,8 +217,7 @@ fn reimport_after_last_forget_requires_current_guide_tombstone_and_keeps_offline
     assert_eq!(authorize(&mut client, OTHER, old)["ok"], false);
     assert_eq!(link(&mut client, "8")["ok"], false);
     assert_eq!(fs::read(&pos).unwrap(), empty);
-    // A retained legacy body beneath the other guide's tombstone cannot block removal.
-    assert!(root.join("guides").join(format!("{ID}.json")).is_file());
+    // The retained legacy body beneath the other guide's tombstone cannot block removal.
     assert_eq!(
         client.call("guides.remove_offline", json!({"guide_id":OTHER}))["ok"],
         true
