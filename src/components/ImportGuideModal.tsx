@@ -29,10 +29,8 @@ export interface ImportGuideDraft {
   identity: GuideIdentity | null;
 }
 
-interface OfflineLinkState {
-  linked: boolean;
-  reimportPublicationId?: string;
-}
+type OfflineLinkState =
+  { state: "complete" } | { state: "missing"; reimportPublicationId: string };
 
 export function ImportGuideModal({
   games,
@@ -86,8 +84,13 @@ export function ImportGuideModal({
   const busy = task?.phase === "downloading" || task?.phase === "canceling";
   const locked = busy || opening;
   const [offline, setOffline] = useState<
-    (OfflineLinkState & { guide: GuideIdentity }) | null
+    | ((OfflineLinkState | { state: "unknown" }) & { guide: GuideIdentity })
+    | null
   >(null);
+  const [confirmedRecovery, setConfirmedRecovery] = useState<string | null>(
+    null,
+  );
+  const [checkVersion, setCheckVersion] = useState(0);
   let localGuideId: string | undefined;
   try {
     localGuideId = parseHeyboxUrl(text).guideId;
@@ -101,30 +104,38 @@ export function ImportGuideModal({
       const selected = { appId, guideId: localGuideId };
       void offlineLink
         .check(selected)
+        .catch(() => null)
         .then((available) => {
-          if (current && available)
-            setOffline({ guide: selected, ...available });
-        })
-        .catch(() => {});
+          if (current)
+            setOffline({
+              guide: selected,
+              ...(available ?? { state: "unknown" }),
+            });
+        });
     }
     return () => {
       current = false;
     };
-  }, [appId, localGuideId, offlineLink, task?.phase]);
+  }, [appId, localGuideId, offlineLink, task?.phase, checkVersion]);
   const selectedOffline =
     offline?.guide.appId === appId && offline.guide.guideId === localGuideId
       ? offline
       : null;
+  const recovery =
+    selectedOffline?.state === "missing" ? selectedOffline : null;
+  const checkingOffline = !!offlineLink && !!localGuideId && !selectedOffline;
   const needsRecoveryLink =
-    !!selectedOffline?.reimportPublicationId && !selectedOffline.linked;
+    recovery !== null && confirmedRecovery !== recovery.reimportPublicationId;
   const readTarget =
-    selectedOffline?.linked && !selectedOffline.reimportPublicationId
+    selectedOffline?.state === "complete"
       ? selectedOffline.guide
       : !offlineLink && task?.phase === "complete"
         ? identity
         : null;
   const progress = task?.progress;
   const updateDraft = (change: Partial<ImportGuideDraft>) => {
+    if (change.text !== undefined || change.game !== undefined)
+      setConfirmedRecovery(null);
     const next = { ...draftRef.current, ...change };
     draftRef.current = next;
     setDraft(next);
@@ -137,7 +148,13 @@ export function ImportGuideModal({
     updateDraft({ text: link, identity: null });
   };
   const start = () => {
-    if (starting.current || openingRef.current || busy || needsRecoveryLink)
+    if (
+      starting.current ||
+      openingRef.current ||
+      busy ||
+      checkingOffline ||
+      needsRecoveryLink
+    )
       return;
     try {
       const parsed = parseHeyboxUrl(text);
@@ -167,36 +184,30 @@ export function ImportGuideModal({
     try {
       await action();
     } catch (cause) {
-      if (mounted.current)
+      if (mounted.current) {
         setError(cause instanceof Error ? cause.message : String(cause));
+        setCheckVersion((version) => version + 1);
+      }
     } finally {
       openingRef.current = false;
       if (mounted.current) setOpening(false);
     }
   };
-  const link = () => {
-    if (
-      !offlineLink ||
-      !selectedOffline ||
-      selectedOffline.linked ||
-      starting.current ||
-      busy
-    )
-      return;
+  const linkForRecovery = () => {
+    if (!offlineLink || !recovery || starting.current || busy) return;
     void runModalAction(async () => {
-      await offlineLink.link(
-        selectedOffline.guide,
-        selectedOffline.reimportPublicationId,
-      );
+      await offlineLink.link(recovery.guide, recovery.reimportPublicationId);
       if (mounted.current) {
         updateDraft({ identity: null });
-        setOffline({ ...selectedOffline, linked: true });
+        setConfirmedRecovery(recovery.reimportPublicationId);
       }
     });
   };
   const open = () => {
-    if (!readTarget) return;
+    if (!readTarget || starting.current || busy) return;
     void runModalAction(async () => {
+      if (offlineLink) await offlineLink.link(readTarget);
+      if (!mounted.current) return;
       await onOpen(readTarget);
       if (mounted.current) closeModal?.();
     });
@@ -256,11 +267,10 @@ export function ImportGuideModal({
                         : `正在下载图片 ${progress.completed}/${progress.total}`}
               </BusyLabel>
             )}
-            {selectedOffline?.linked && !busy && `已关联到${game?.label}。`}
-            {selectedOffline?.linked &&
-              selectedOffline.reimportPublicationId &&
+            {recovery &&
+              !needsRecoveryLink &&
               !busy &&
-              "请保存完整图文以重新下载。"}
+              `已关联到${game?.label}。请保存完整图文以重新下载。`}
             {readTarget &&
               task?.phase === "complete" &&
               "正文和图片已完整保存。在游戏内按 Y 即可切换到这篇攻略。"}
@@ -283,7 +293,13 @@ export function ImportGuideModal({
       </DialogBody>
       <DialogFooter>
         <Button
-          disabled={locked || !appId || !text.trim() || needsRecoveryLink}
+          disabled={
+            locked ||
+            !appId ||
+            !text.trim() ||
+            checkingOffline ||
+            needsRecoveryLink
+          }
           onClick={start}
         >
           {task?.phase === "failed" ? "重试导入" : "保存完整图文"}
@@ -296,20 +312,30 @@ export function ImportGuideModal({
             取消导入
           </Button>
         )}
-        {selectedOffline && !selectedOffline.linked && (
-          <Button disabled={locked} aria-busy={opening} onClick={link}>
+        {recovery && (
+          <Button
+            disabled={locked}
+            aria-busy={opening}
+            onClick={linkForRecovery}
+          >
             {opening ? (
               <BusyLabel>正在关联…</BusyLabel>
-            ) : selectedOffline.reimportPublicationId ? (
+            ) : needsRecoveryLink ? (
               "关联本游戏以重新下载"
             ) : (
-              "关联已有离线版"
+              "重新确认关联"
             )}
           </Button>
         )}
         {readTarget && (
-          <Button disabled={opening} aria-busy={opening} onClick={open}>
-            {opening ? <BusyLabel>正在打开…</BusyLabel> : "立即阅读"}
+          <Button disabled={locked} aria-busy={opening} onClick={open}>
+            {opening ? (
+              <BusyLabel>正在打开…</BusyLabel>
+            ) : offlineLink ? (
+              "关联并阅读离线版"
+            ) : (
+              "立即阅读"
+            )}
           </Button>
         )}
         <Button onClick={closeModal}>关闭</Button>

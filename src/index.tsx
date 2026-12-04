@@ -622,15 +622,11 @@ export default definePlugin(() => {
         downloads={downloads}
         offlineLink={{
           check: async (identity) => {
-            const [status, position] = await Promise.all([
-              getGuideDownloadStatus(identity.guideId),
-              getReaderPosition(makeGuideKey(identity)),
-            ]);
-            const linked = position !== null;
-            if (status.state === "complete") return { linked };
+            const status = await getGuideDownloadStatus(identity.guideId);
+            if (status.state === "complete") return { state: "complete" };
             if (status.state === "missing" && status.reimportPublicationId) {
               return {
-                linked,
+                state: "missing",
                 reimportPublicationId: status.reimportPublicationId,
               };
             }

@@ -875,13 +875,12 @@ describe("plugin download completion notification", () => {
       completed: 1,
       total: 1,
     });
-    steam.backend.get_reader_position.mockResolvedValue(null);
+    // A reader autosave may outlive the membership granted by the writer.
+    steam.backend.get_reader_position.mockResolvedValue(position);
     await (plugin.content as ReactElement<GripPanelProps>).props.openImport!();
     const { offlineLink } = steam.showModal.mock.calls[0][0].props;
-    expect(await offlineLink!.check(target)).toEqual({ linked: false });
-    expect(steam.backend.get_reader_position).toHaveBeenCalledWith(
-      "456:heybox-249c72219fed",
-    );
+    expect(await offlineLink!.check(target)).toEqual({ state: "complete" });
+    expect(steam.backend.get_reader_position).not.toHaveBeenCalled();
     expect(steam.backend.link_offline_guide).not.toHaveBeenCalled();
     steam.backend.link_offline_guide
       .mockResolvedValueOnce(false)
@@ -900,10 +899,11 @@ describe("plugin download completion notification", () => {
       reimportPublicationId: pending,
     });
     expect(await offlineLink!.check(target)).toEqual({
-      linked: false,
+      state: "missing",
       reimportPublicationId: pending,
     });
     steam.backend.link_offline_guide.mockResolvedValueOnce(true);
+    expect(steam.backend.link_offline_guide).toHaveBeenCalledTimes(2);
     await offlineLink!.link(target, pending);
     expect(steam.backend.link_offline_guide).toHaveBeenLastCalledWith(
       target.guideId,
