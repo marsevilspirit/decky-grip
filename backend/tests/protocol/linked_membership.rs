@@ -225,3 +225,77 @@ fn the_remaining_linked_game_can_republish_without_signing_a_recreated_owner_boo
         );
     }
 }
+
+fn recover_pending_without_the_departing_game(a_was_authorized: bool) {
+    for version in [1, 2] {
+        let temp = TestDirectory::new();
+        let root = &temp.0;
+        let mut a = Sidecar::start(root, true);
+        publish(&mut a, root, version);
+        assert_eq!(forget(&mut a, OWNER)["result"], json!({"removed":true}));
+        let status = query(&mut a, "guides.download_status");
+        assert_eq!(status["state"], "missing");
+        let current = &status["reimportPublicationId"];
+        assert!(current.is_string());
+        let claim = |client: &mut Sidecar, app: &str| {
+            let reply = client.call(
+                "guides.link_offline",
+                json!({
+                    "guide_id":ID, "app_id":app, "reimport_publication_id":current
+                }),
+            );
+            assert_eq!(reply["result"], true, "{reply}");
+        };
+        if a_was_authorized {
+            claim(&mut a, OWNER);
+        } else {
+            assert_eq!(save(&mut a, OWNER, 12.5)["ok"], true);
+        }
+        let mut b = Sidecar::start(root, true);
+        claim(&mut b, LINKED);
+        let bookmark = save(&mut b, LINKED, 72.5)["result"].clone();
+        let held = a_was_authorized.then(|| {
+            let stage = a.try_stage("A stale download", false, true);
+            assert_eq!(stage["ok"], true, "{stage}");
+            stage["result"]["token"].clone()
+        });
+        assert_eq!(forget(&mut b, OWNER)["result"], json!({"removed":true}));
+        if let Some(stale_token) = held {
+            assert_eq!(save(&mut b, OWNER, 14.5)["ok"], true);
+            let late = a.commit(stale_token, OWNER);
+            assert_eq!(late["ok"], false, "{late}");
+        }
+        drop(a);
+        drop(b);
+
+        let mut cold = Sidecar::start(root, true);
+        assert_eq!(position(&mut cold, LINKED), bookmark);
+        assert!(query(&mut cold, "guides.get_cached").is_null());
+        assert_eq!(
+            query(&mut cold, "guides.download_status")["state"],
+            "missing"
+        );
+        // B already chose to download on this withdrawal; a second link prompt
+        // must not be needed after another reader removes an unrelated bookmark.
+        let stage = cold.try_stage("B recovered", false, true);
+        assert_eq!(stage["ok"], true, "{stage}");
+        let ready = cold.commit(stage["result"]["token"].clone(), LINKED);
+        assert_eq!(ready["ok"], true, "{ready}");
+        assert_eq!(document(&marker(root))["appIds"], json!([LINKED]));
+        assert_eq!(position(&mut cold, LINKED), bookmark);
+        assert_eq!(
+            query(&mut cold, "guides.get_cached")["title"],
+            "B recovered"
+        );
+    }
+}
+
+#[test]
+fn forgetting_one_of_two_pending_claims_preserves_the_other_and_rejects_the_old_token() {
+    recover_pending_without_the_departing_game(true);
+}
+
+#[test]
+fn forgetting_only_a_bookmark_on_a_pending_guide_preserves_the_other_games_claim() {
+    recover_pending_without_the_departing_game(false);
+}
