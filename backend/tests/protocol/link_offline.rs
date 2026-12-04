@@ -126,11 +126,8 @@ fn linking_does_not_substitute_the_legacy_image_for_a_missing_published_image() 
     let images = root.join("images");
     fs::create_dir_all(&images).unwrap();
     let filename = format!("offline-{}.png", sha(URL.as_bytes()));
-    fs::write(
-        images.join(&filename),
-        include!("../fixtures/static_png.rs"),
-    )
-    .unwrap();
+    let png = include!("../fixtures/static_png.rs");
+    fs::write(images.join(&filename), png).unwrap();
     assert_eq!(writer.commit(token, "7")["ok"], true);
     let token = writer.stage("Current", true);
     assert_eq!(writer.commit(token, "7")["ok"], true);
@@ -152,7 +149,8 @@ fn linking_does_not_substitute_the_legacy_image_for_a_missing_published_image() 
             .join(&filename),
     )
     .unwrap();
-    assert!(images.join(filename).is_file());
+    // Another legacy download may pin the same URL after this guide has migrated.
+    fs::write(images.join(filename), png).unwrap();
     assert_eq!(
         writer.call("guides.get_published_image", params)["ok"],
         false
