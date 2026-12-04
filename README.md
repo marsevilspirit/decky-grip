@@ -400,8 +400,9 @@ published as a v2 edition that authorizes the current game can be updated with
 the local `bin/grip-sidecar guide-import-local` command. It publishes an
 edited offline JSON document. The game keeps using the last published guide
 while you edit your copy. A successful change includes games explicitly linked
-to that edition and preserves their reading positions. Decky AI can use the new
-route after the player explicitly prepares the new edition.
+to that edition and preserves their reading positions. Reopen the GRIP reader
+to see the published edit. Decky AI can use the new route after the player
+explicitly prepares the new edition.
 
 From a local shell, set `positions` to the absolute path of GRIP's
 `positions.json`, `app` to the current game's decimal Steam App ID, and
