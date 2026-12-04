@@ -434,3 +434,6 @@ mod link_offline;
 
 #[path = "v1_relink.rs"]
 mod v1_relink;
+
+#[path = "linked_membership.rs"]
+mod linked_membership;

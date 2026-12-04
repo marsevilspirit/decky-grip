@@ -1,0 +1,173 @@
+use super::*;
+
+const OWNER: &str = "7";
+const LINKED: &str = "8";
+
+fn publish(client: &mut Sidecar, root: &Path, version: u64) -> Value {
+    // A first ordinary download creates v1. Updating the same guide selects a v2 edition.
+    for _ in 0..version {
+        let staged = client.try_stage("Bridge", false, true);
+        assert_eq!(staged["ok"], true, "{staged}");
+        assert_eq!(
+            client.commit(staged["result"]["token"].clone(), OWNER)["ok"],
+            true
+        );
+    }
+    let receipt = document(&marker(root));
+    assert_eq!(receipt["version"], version);
+    assert_eq!(receipt["appIds"], json!([OWNER]));
+    receipt
+}
+
+fn position(client: &mut Sidecar, app: &str) -> Value {
+    let response = client.call(
+        "reader_positions.get",
+        json!({"guide_key": format!("{app}:{ID}")}),
+    );
+    assert_eq!(response["ok"], true, "{response}");
+    response["result"].clone()
+}
+
+fn query(client: &mut Sidecar, method: &str) -> Value {
+    let response = client.call(method, json!({"guide_id": ID}));
+    assert_eq!(response["ok"], true, "{response}");
+    response["result"].clone()
+}
+
+fn associate(client: &mut Sidecar) {
+    let linked = client.call(
+        "guides.link_offline",
+        json!({"guide_id": ID, "app_id": LINKED}),
+    );
+    assert_eq!(linked["result"], true, "{linked}");
+}
+
+fn assert_offline(client: &mut Sidecar, app: &str) {
+    let listed = client.call("guides.list", json!({"app_id": app}));
+    assert_eq!(listed["result"][0]["guideId"], ID, "{listed}");
+    assert_eq!(query(client, "guides.download_status")["state"], "complete");
+    let body = query(client, "guides.get_cached");
+    assert_eq!(body["title"], "Bridge");
+    assert_eq!(body["offline"], true);
+}
+
+fn assert_withdrawn(client: &mut Sidecar, root: &Path, prior: &Value) {
+    assert_eq!(query(client, "guides.download_status")["state"], "missing");
+    assert!(query(client, "guides.get_cached").is_null());
+    assert_eq!(document(&marker(root))["state"], "pending");
+    if prior["version"] == 2 {
+        let edition = root
+            .join("guide-editions-v2")
+            .join(ID)
+            .join(prior["publicationId"].as_str().unwrap());
+        assert!(!edition.join("body.json").exists());
+    }
+}
+
+fn remaining_offline_reader(version: u64) {
+    let temp = TestDirectory::new();
+    let root = &temp.0;
+    let mut writer = Sidecar::start(root, true);
+    let prior = publish(&mut writer, root, version);
+    let mut reader = Sidecar::start(root, false);
+    associate(&mut reader);
+    let bookmark = save(&mut reader, LINKED, 19.25)["result"].clone();
+    assert_eq!(bookmark["scroll_top"], 19.25);
+    assert_offline(&mut reader, LINKED);
+    assert_eq!(document(&marker(root))["appIds"], json!([OWNER]));
+
+    let staged = writer.try_stage("Late route", false, true);
+    assert_eq!(staged["ok"], true, "{staged}");
+    assert_eq!(
+        forget(&mut reader, OWNER)["result"],
+        json!({"removed": true})
+    );
+    drop(reader);
+
+    let mut cold = Sidecar::start(root, false);
+    assert_eq!(position(&mut cold, LINKED), bookmark);
+    assert!(position(&mut cold, OWNER).is_null());
+    assert_offline(&mut cold, LINKED);
+    let receipt = document(&marker(root));
+    if receipt["state"] == "ready" {
+        // This is the public Decky receipt. Merely linking a reader or forgetting
+        // the signer cannot sign the new game, or keep the removed signer authorized.
+        let apps = receipt["appIds"].as_array().unwrap();
+        assert!(!apps.iter().any(|app| app == OWNER || app == LINKED));
+    }
+    let updated = save(&mut cold, LINKED, 80.5)["result"].clone();
+    assert_eq!(updated["scroll_top"], 80.5);
+    // A late progress writer can recreate a mark, but cannot revive A's authorization.
+    assert_eq!(save(&mut cold, OWNER, 2.0)["ok"], true);
+    assert_eq!(
+        writer.commit(staged["result"]["token"].clone(), OWNER)["ok"],
+        false
+    );
+    drop(writer);
+    drop(cold);
+
+    let mut restarted = Sidecar::start(root, false);
+    assert_eq!(position(&mut restarted, LINKED), updated);
+    assert_offline(&mut restarted, LINKED);
+    assert_eq!(
+        forget(&mut restarted, LINKED)["result"],
+        json!({"removed":true})
+    );
+    assert_withdrawn(&mut restarted, root, &prior);
+}
+
+#[test]
+fn v1_reader_stays_offline_after_its_signer_leaves() {
+    remaining_offline_reader(1);
+}
+
+#[test]
+fn v2_reader_stays_offline_after_its_signer_leaves() {
+    remaining_offline_reader(2);
+}
+
+#[test]
+fn forget_the_linked_game_first_keeps_the_signer_but_late_saves_cannot_hold_the_guide() {
+    for version in [1, 2] {
+        let temp = TestDirectory::new();
+        let root = &temp.0;
+        let mut signer = Sidecar::start(root, true);
+        let prior = publish(&mut signer, root, version);
+        let own = save(&mut signer, OWNER, 31.5)["result"].clone();
+        let mut reader = Sidecar::start(root, false);
+        associate(&mut reader);
+        assert_eq!(
+            forget(&mut reader, LINKED)["result"],
+            json!({"removed":true})
+        );
+        assert!(position(&mut reader, LINKED).is_null());
+        assert_eq!(position(&mut signer, OWNER), own);
+        assert_offline(&mut signer, OWNER);
+        assert_eq!(document(&marker(root)), prior);
+
+        assert_eq!(save(&mut reader, LINKED, 22.0)["ok"], true);
+        assert_eq!(
+            forget(&mut signer, OWNER)["result"],
+            json!({"removed":true})
+        );
+        assert_withdrawn(&mut reader, root, &prior);
+    }
+}
+
+#[test]
+fn a_bookmark_alone_cannot_keep_an_edition_after_the_last_player_forgets_it() {
+    for version in [1, 2] {
+        let temp = TestDirectory::new();
+        let root = &temp.0;
+        let mut signer = Sidecar::start(root, true);
+        let prior = publish(&mut signer, root, version);
+        let mut other = Sidecar::start(root, false);
+        assert_eq!(save(&mut other, LINKED, 19.25)["ok"], true);
+        assert_eq!(
+            forget(&mut signer, OWNER)["result"],
+            json!({"removed":true})
+        );
+        assert_eq!(position(&mut other, LINKED)["scroll_top"], 19.25);
+        assert_withdrawn(&mut other, root, &prior);
+    }
+}
