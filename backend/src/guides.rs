@@ -1,3 +1,7 @@
+mod editions;
+mod local_input;
+mod local_reimport;
+mod retire;
 use crate::byte_lru::ByteLru;
 use crate::guide_html::{
     MAX_LABEL_CHARS, MAX_PAGE_NODES, MAX_PAGE_TEXT_CHARS, MAX_SANITIZED_HTML_BYTES, MAX_SECTIONS,
@@ -5,12 +9,15 @@ use crate::guide_html::{
     sanitize_fragment_with_stats, sanitize_import_fragment, source_url as guide_source_url,
     valid_guide_id, valid_resource_id,
 };
-use crate::guide_images::{GuideImageCache, OrphanImages};
+use crate::guide_images::{GuideImageCache, OrphanImages, StagedImages};
+use crate::guide_sources::{Publication, Scope, supersedes_legacy_body};
+use crate::reader_positions::ReaderPositionStore;
 use crate::storage::{
     AtomicReplaceError, FileSignature, KeyLockPool, ReadError, atomic_replace, lock,
     read_bounded_regular_file, signature, sync_directory,
 };
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
@@ -42,6 +49,7 @@ type Clock = dyn Fn() -> u64 + Send + Sync;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GuideErrorKind {
+    Capacity,
     Validation,
     Download,
     Parse,
@@ -156,6 +164,7 @@ pub struct GuideReader {
     memo: Mutex<MemoState>,
     summaries: Mutex<MemoState>,
     disk_lock: Mutex<()>,
+    verified_edition_images: Mutex<HashMap<PathBuf, (FileSignature, String)>>,
     generation: Mutex<u64>,
     prepared: Mutex<HashMap<String, PreparedGuide>>,
     #[cfg(test)]
@@ -171,7 +180,24 @@ enum CacheRead {
     Summary,
 }
 
+pub(crate) struct ImportAssociation<'a> {
+    pub(crate) app: &'a str,
+    pub(crate) store: &'a ReaderPositionStore,
+    pub(crate) apps: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Download,
+    Import,
+    Refresh,
+}
+
 struct PreparedGuide {
+    _legacy_pins: Option<fs::File>,
+    publication_snapshot: Option<[u8; 32]>,
+    imported: bool,
+    refresh: Option<Arc<StagedImages>>,
     token: String,
     document: Value,
     generation: u64,
@@ -210,27 +236,54 @@ impl GuideReader {
         F: Fn(&str, Duration, usize) -> Result<Vec<u8>, GuideError> + Send + Sync + 'static,
         N: Fn() -> u64 + Send + Sync + 'static,
     {
-        let reader = Self {
-            cache_directory: cache_directory.into(),
-            fetcher: Arc::new(fetcher),
-            now_ms: Arc::new(now_ms),
+        let reader = Self::build(
+            cache_directory.into(),
+            Arc::new(fetcher),
+            Arc::new(now_ms),
+            limits,
+        );
+        if let Err(error) = crate::edition_files::recover(&reader.cache_directory) {
+            eprintln!("grip-sidecar: skipped guide edition recovery: {error}");
+        }
+        {
+            let _disk = lock(&reader.disk_lock);
+            reader.prune_to_quota_locked(None);
+        }
+        reader
+    }
+
+    pub(crate) fn for_local_import(directory: PathBuf) -> Self {
+        Self::build(
+            directory,
+            Arc::new(|_, _, _| Err(GuideError::cache("本地导入不使用网络"))),
+            Arc::new(system_now_ms),
+            GuideLimits::default(),
+        )
+    }
+
+    fn build(
+        cache_directory: PathBuf,
+        fetcher: Arc<Fetcher>,
+        now_ms: Arc<Clock>,
+        limits: GuideLimits,
+    ) -> Self {
+        Self {
+            cache_directory,
+            fetcher,
+            now_ms,
             limits,
             guide_locks: KeyLockPool::default(),
             memo: Mutex::new(MemoState::default()),
             summaries: Mutex::new(MemoState::default()),
             disk_lock: Mutex::new(()),
+            verified_edition_images: Mutex::new(HashMap::new()),
             generation: Mutex::new(0),
             prepared: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fail_publish_sync: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             validation_count: AtomicU64::new(0),
-        };
-        {
-            let _disk = lock(&reader.disk_lock);
-            reader.prune_to_quota_locked(None);
         }
-        reader
     }
 
     pub fn get(&self, guide_id: &str, force_refresh: bool) -> Result<Value, GuideError> {
@@ -261,6 +314,15 @@ impl GuideReader {
     ) -> Result<Value, GuideError> {
         validate_guide_id(guide_id)?;
         self.guide_locks.with(guide_id, || {
+            let publication = Publication::lock(&self.cache_directory, guide_id, false)
+                .map_err(publication_error)?;
+            if let Some(p) = &publication {
+                if p.record(guide_id).map_err(publication_error)?.is_some()
+                    || p.has_floor().map_err(publication_error)?
+                {
+                    return Err(GuideError::cache("请通过重新导入更新已登记的指南"));
+                }
+            }
             let generation = *lock(&self.generation);
             let (document, from_cache) = if force_refresh {
                 (self.fetch_and_validate(guide_id, (self.now_ms)())?, false)
@@ -270,7 +332,14 @@ impl GuideReader {
                     None => (self.fetch_and_validate(guide_id, (self.now_ms)())?, false),
                 }
             };
-            self.stage(document, from_cache, generation, images)
+            self.stage(
+                document,
+                from_cache,
+                generation,
+                images,
+                publication.as_ref(),
+                Stage::Download,
+            )
         })
     }
 
@@ -279,6 +348,15 @@ impl GuideReader {
         &self,
         guide: &Value,
         images: &GuideImageCache,
+    ) -> Result<Value, GuideError> {
+        self.prepare_import_with_refresh(guide, images, false)
+    }
+
+    pub fn prepare_import_with_refresh(
+        &self,
+        guide: &Value,
+        images: &GuideImageCache,
+        force_refresh: bool,
     ) -> Result<Value, GuideError> {
         if serde_json::to_vec(guide)
             .map_err(|_| GuideError::validation("导入数据无效"))?
@@ -358,7 +436,20 @@ impl GuideReader {
                     "导入正文与完整图片清单不一致，未保存",
                 ));
             }
-            self.stage(document, false, generation, images)
+            let publication = Publication::lock(&self.cache_directory, guide_id, true)
+                .map_err(publication_error)?;
+            self.stage(
+                document,
+                false,
+                generation,
+                images,
+                publication.as_ref(),
+                if force_refresh {
+                    Stage::Refresh
+                } else {
+                    Stage::Import
+                },
+            )
         })
     }
 
@@ -368,6 +459,8 @@ impl GuideReader {
         from_cache: bool,
         generation: u64,
         images: &GuideImageCache,
+        publication: Option<&Publication>,
+        stage: Stage,
     ) -> Result<Value, GuideError> {
         let guide_id = document["guideId"]
             .as_str()
@@ -376,6 +469,7 @@ impl GuideReader {
         let bytes = serde_json::to_vec(&document)
             .map_err(|_| GuideError::cache("指南无法编码"))?
             .len();
+        let _gc_scope = self.gc_scope(publication)?;
         let _disk = lock(&self.disk_lock);
         if generation != *lock(&self.generation) {
             return Err(GuideError::cache("缓存已清理，请重新下载"));
@@ -390,6 +484,38 @@ impl GuideReader {
         if bytes > MAX_CACHE_BYTES as usize || used + bytes > MAX_MEMORY_CACHE_BYTES {
             return Err(GuideError::cache("正在准备的指南过多，请等待其他下载完成"));
         }
+        let publish = publication.is_some_and(Publication::publishes);
+        let record = publication
+            .map(|p| p.record(&guide_id))
+            .transpose()
+            .map_err(publication_error)?
+            .flatten();
+        let floor = publication
+            .map(|p| p.has_floor())
+            .transpose()
+            .map_err(publication_error)?
+            .unwrap_or(false);
+        if (record.is_some() || floor) && !publish {
+            return Err(GuideError::cache("已登记指南需要启用来源发布后重新导入"));
+        }
+        if stage != Stage::Refresh && (floor || record.as_ref().is_some_and(supersedes_legacy_body))
+        {
+            return Err(GuideError::cache("请主动重新下载此指南以更新离线图片"));
+        }
+        // The import dialog always asks to refresh. A guide with no prior
+        // content takes the original first-download path, establishing its game.
+        let refreshing = stage == Stage::Refresh
+            && publish
+            && (record.is_some() || floor || self.has_legacy_body(&guide_id)?);
+        let refresh = if refreshing {
+            Some(Arc::new(
+                images
+                    .start_refresh(&document_image_urls(&document)?)
+                    .map_err(editions::image_error)?,
+            ))
+        } else {
+            None
+        };
         let token = format!(
             "{}-{}-{}",
             std::process::id(),
@@ -404,9 +530,22 @@ impl GuideReader {
             from_cache,
             is_stale((self.now_ms)(), fetched_at(&document)),
         );
+        let publication_snapshot = match publication {
+            Some(p) => p.current(&guide_id, true).map_err(publication_error)?,
+            None => None,
+        };
+        let legacy_pins = if refresh.is_none() && !document_image_urls(&document)?.is_empty() {
+            Some(retire::protect_pins(&self.cache_directory)?)
+        } else {
+            None
+        };
         prepared.insert(
             guide_id,
             PreparedGuide {
+                _legacy_pins: legacy_pins,
+                publication_snapshot,
+                imported: stage != Stage::Download,
+                refresh,
                 token: token.clone(),
                 document,
                 generation,
@@ -414,7 +553,11 @@ impl GuideReader {
             },
         );
         self.reclaim_images_locked(images, &prepared, OrphanImages::RetryCache);
-        Ok(json!({"token": token, "guide": guide}))
+        let mut result = json!({"token": token, "guide": guide});
+        if refreshing {
+            result["refreshImages"] = json!(true);
+        }
+        Ok(result)
     }
 
     pub fn commit(
@@ -423,25 +566,132 @@ impl GuideReader {
         token: &str,
         images: &crate::guide_images::GuideImageCache,
     ) -> Result<Value, GuideError> {
+        self.commit_staged(guide_id, token, images, None, false)
+    }
+
+    pub(crate) fn commit_staged(
+        &self,
+        guide_id: &str,
+        token: &str,
+        images: &GuideImageCache,
+        association: Option<ImportAssociation<'_>>,
+        check_origin: bool,
+    ) -> Result<Value, GuideError> {
         validate_guide_id(guide_id)?;
         self.guide_locks.with(guide_id, || {
+            let publication =
+                Publication::lock(&self.cache_directory, guide_id, association.is_some())
+                    .map_err(publication_error)?;
+            let _gc_scope = self.gc_scope(publication.as_ref())?;
             let _disk = lock(&self.disk_lock);
             let mut prepared = lock(&self.prepared);
             let candidate = prepared
                 .get(guide_id)
                 .filter(|candidate| {
-                    candidate.token == token && candidate.generation == *lock(&self.generation)
+                    candidate.token == token
+                        && candidate.generation == *lock(&self.generation)
+                        && (!check_origin || candidate.imported == association.is_some())
                 })
                 .ok_or_else(|| GuideError::cache("下载任务已失效，未替换原指南，请重试"))?;
             let urls = document_image_urls(&candidate.document)?;
-            let _images = images
-                .downloaded_guard(&urls)
+            if let Some(publication) = &publication {
+                if publication
+                    .current(guide_id, false)
+                    .map_err(publication_error)?
+                    != candidate.publication_snapshot
+                {
+                    return Err(GuideError::cache("指南发布版本已变更，请重新导入"));
+                }
+            }
+            let publish = publication.as_ref().is_some_and(Publication::publishes);
+            if let Some(p) = &publication {
+                let previous = p.record(guide_id).map_err(publication_error)?;
+                let floor = p.has_floor().map_err(publication_error)?;
+                if (previous.is_some() || floor) && !publish {
+                    return Err(GuideError::cache(
+                        "已登记指南不可用未启用的写方或普通下载令牌更新",
+                    ));
+                }
+                if (floor || previous.as_ref().is_some_and(supersedes_legacy_body))
+                    && candidate.refresh.is_none()
+                {
+                    return Err(GuideError::cache("请主动重新下载此指南以更新离线图片"));
+                }
+                let migrating =
+                    publish && (previous.is_some() || self.has_legacy_body(guide_id)?);
+                if let Some(binding) = association
+                    .as_ref()
+                    .filter(|_| candidate.refresh.is_some() || migrating)
+                {
+                    let pinned;
+                    let staged = match &candidate.refresh {
+                        Some(stage) => stage.as_ref(),
+                        None => {
+                            pinned = images.stage_pinned(&urls).map_err(editions::image_error)?;
+                            &pinned
+                        }
+                    };
+                    let updated = self.install_edition(
+                        guide_id,
+                        &candidate.document,
+                        staged,
+                        images,
+                        p,
+                        binding,
+                    )?;
+                    prepared.remove(guide_id);
+                    self.retire_migrated(
+                        images,
+                        updated["publicationId"].as_str().map(|id| (guide_id, id)),
+                    );
+                    return Ok(updated);
+                }
+            }
+            let (images_guard, manifest) = images
+                .downloaded_guard(&urls, publish)
                 .map_err(|error| GuideError::cache(error.message()))?;
+            let receipt = association
+                .as_ref()
+                .filter(|_| publish)
+                .map(|a| Publication::ready(guide_id, a.app, &a.apps, manifest))
+                .transpose()
+                .map_err(publication_error)?;
             let mut document = candidate.document.clone();
             document["offline"] = json!(true);
-            self.write_cache_unlocked(&document)?;
+            if let Some(publication) = &publication {
+                publication
+                    .before_legacy_write(guide_id)
+                    .map_err(publication_error)?;
+            }
+            let digest = self.write_cache_unlocked(&document, publish)?;
             prepared.remove(guide_id);
-            drop(_images);
+            if let Some(ImportAssociation { app, store, .. }) = association {
+                let key = format!("{app}:{guide_id}");
+                let apps = if publish {
+                    store.touch_with_apps(&key, true).map(|(_, apps)| apps)
+                } else {
+                    store.touch(&key).map(|_| Vec::new())
+                }
+                .map_err(|error| {
+                    GuideError::cache(format!(
+                        "图文已保存，但游戏关联记录保存失败，请重试导入：{}",
+                        error.message()
+                    ))
+                })?;
+                let receipt = receipt.map(|mut receipt| {
+                    receipt["appIds"] = json!(apps);
+                    receipt
+                });
+                if let (Some(publication), Some(receipt), Some(digest)) =
+                    (&publication, receipt, digest)
+                {
+                    publication
+                        .publish(receipt, digest)
+                        .map_err(publication_error)?;
+                }
+            }
+            drop(images_guard);
+            self.retire_migrated(images, None);
             self.reclaim_images_locked(images, &prepared, OrphanImages::OfflineOnly);
             Ok(with_cache_status(&document, true, false))
         })
@@ -454,6 +704,7 @@ impl GuideReader {
         images: &GuideImageCache,
     ) -> Result<bool, GuideError> {
         validate_guide_id(guide_id)?;
+        let _gc_scope = self.gc_scope(None)?;
         let _disk = lock(&self.disk_lock);
         let mut prepared = lock(&self.prepared);
         if prepared
@@ -461,6 +712,7 @@ impl GuideReader {
             .is_some_and(|candidate| candidate.token == token)
         {
             prepared.remove(guide_id);
+            self.retire_migrated(images, None);
             self.reclaim_images_locked(images, &prepared, OrphanImages::RetryCache);
             return Ok(true);
         }
@@ -487,9 +739,10 @@ impl GuideReader {
                 if Some(id) == excluding {
                     continue;
                 }
-                // Fail closed for corrupt, unreadable, or symlinked bodies, not just regular entries.
+                // Only these legacy bodies reference shared URL images. A withdrawn
+                // immutable edition must not block cleanup of unrelated guides.
                 let document = self
-                    .read_cache_without_memoizing(id)?
+                    .read_selected_body(id, CacheRead::UnretainedBody, None)?
                     .ok_or_else(|| GuideError::cache("指南缓存已变化，未清理图片"))?;
                 urls.extend(document_image_urls(&document)?);
             }
@@ -543,6 +796,7 @@ impl GuideReader {
     }
 
     pub fn clear_guide_cache(&self) -> Result<Value, GuideError> {
+        let _scope = self.revoke_publications()?;
         let _disk = lock(&self.disk_lock);
         {
             let mut generation = lock(&self.generation);
@@ -586,6 +840,22 @@ impl GuideReader {
         }))
     }
 
+    fn gc_scope(&self, held: Option<&Publication>) -> Result<Option<Scope>, GuideError> {
+        if held.is_some() {
+            Ok(None)
+        } else {
+            Scope::lock(&self.cache_directory)
+                .map(Some)
+                .map_err(publication_error)
+        }
+    }
+
+    pub(crate) fn revoke_publications(&self) -> Result<Scope, GuideError> {
+        let scope = Scope::lock(&self.cache_directory).map_err(publication_error)?;
+        scope.revoke_all().map_err(publication_error)?;
+        Ok(scope)
+    }
+
     pub fn remove_offline_guide(
         &self,
         guide_id: &str,
@@ -593,6 +863,8 @@ impl GuideReader {
     ) -> Result<Value, GuideError> {
         validate_guide_id(guide_id)?;
         self.guide_locks.with(guide_id, || {
+            let publication = Publication::lock(&self.cache_directory, guide_id, false).map_err(publication_error)?;
+            let _gc_scope = self.gc_scope(publication.as_ref())?;
             let _disk = lock(&self.disk_lock);
             let path = self.cache_path(guide_id);
             let metadata = match fs::symlink_metadata(&path) {
@@ -606,6 +878,9 @@ impl GuideReader {
             };
             let mut prepared = lock(&self.prepared);
             let urls = self.referenced_image_urls_locked(&prepared, Some(guide_id))?;
+            if let Some(publication) = &publication {
+                publication.pending(guide_id).map_err(publication_error)?;
+            }
             let (files_removed, bytes_removed) = if let Some(metadata) = metadata {
                 fs::remove_file(path)
                     .map_err(|_| GuideError::cache("cached guide could not be removed"))?;
@@ -639,11 +914,13 @@ impl GuideReader {
             let _disk = lock(&self.disk_lock);
             self.managed_entries_locked()?
         };
+        let published =
+            crate::edition_files::body_usage(&self.cache_directory).map_err(publication_error)?;
         let memo = lock(&self.memo);
         Ok(json!({
-            "bytes": entries.iter().map(|entry| entry.size).sum::<u64>(),
+            "bytes": entries.iter().map(|entry| entry.size).sum::<u64>().saturating_add(published.bytes),
             "diskLimitBytes": self.limits.max_disk_bytes as u64,
-            "files": entries.len() as u64,
+            "files": (entries.len() as u64).saturating_add(published.files),
             "memoryBytes": memo.bytes() as u64,
             "memoryEntries": memo.len() as u64,
             "memoryLimitBytes": self.limits.max_memory_bytes as u64,
@@ -740,49 +1017,76 @@ impl GuideReader {
         guide_id: &str,
         mode: CacheRead,
     ) -> Result<Option<Value>, GuideError> {
+        let edition = crate::guide_sources::edition_record(&self.cache_directory, guide_id)
+            .map_err(publication_error)?;
+        self.read_selected_body(guide_id, mode, edition.as_ref())
+    }
+
+    fn read_selected_body(
+        &self,
+        guide_id: &str,
+        mode: CacheRead,
+        edition: Option<&Value>,
+    ) -> Result<Option<Value>, GuideError> {
         let (memo, limit) = if mode == CacheRead::Summary {
             (&self.summaries, MAX_SUMMARY_CACHE_BYTES)
         } else {
             (&self.memo, self.limits.max_memory_bytes)
         };
         let memoize = mode != CacheRead::UnretainedBody;
-        let promote_body = mode == CacheRead::Body;
+        if edition.is_some_and(|r| r["state"] != "ready") {
+            return Ok(None);
+        }
+        let promote_body = mode == CacheRead::Body && edition.is_none();
         // Check clear's generation without holding the disk lock during HTML validation.
         let summary_generation = (mode == CacheRead::Summary).then(|| {
             let _disk = lock(&self.disk_lock);
             *lock(&self.generation)
         });
-        let path = self.cache_path(guide_id);
+        let immutable = edition.filter(|r| r["version"] == 2);
+        let path = match immutable {
+            Some(record) => crate::edition_files::body_path(
+                &self.cache_directory,
+                guide_id,
+                record["publicationId"].as_str().unwrap(),
+            )
+            .map_err(publication_error)?,
+            None => self.cache_path(guide_id),
+        };
+        let edition_key = edition
+            .as_ref()
+            .map(|r| format!("{guide_id}:{}:{}", r["publicationId"], r["bodySha256"]));
+        let key = edition_key.as_deref().unwrap_or(guide_id);
         for attempt in 0..2 {
-            let known = lock(memo).signature(guide_id).or_else(|| {
+            let known = lock(memo).signature(key).or_else(|| {
                 (mode == CacheRead::Summary)
-                    .then(|| lock(&self.memo).signature(guide_id))
+                    .then(|| lock(&self.memo).signature(key))
                     .flatten()
             });
             let (payload, signature) =
                 match read_bounded_regular_file(&path, MAX_CACHE_BYTES, known) {
                     Ok(value) => value,
                     Err(ReadError::Missing) => {
-                        lock(memo).remove(guide_id);
+                        lock(memo).remove(key);
                         return Ok(None);
                     }
                     Err(ReadError::TooLarge) => {
-                        lock(memo).remove(guide_id);
+                        lock(memo).remove(key);
                         return Err(GuideError::cache("cached guide exceeds the size limit"));
                     }
                     Err(ReadError::Changed) => {
-                        lock(memo).remove(guide_id);
+                        lock(memo).remove(key);
                         if attempt == 0 {
                             continue;
                         }
                         return Err(GuideError::cache("cached guide changed while being read"));
                     }
                     Err(ReadError::Unsafe) => {
-                        lock(memo).remove(guide_id);
+                        lock(memo).remove(key);
                         return Err(GuideError::cache("cached guide could not be read safely"));
                     }
                 };
-            let document = match &payload {
+            let mut document = match &payload {
                 None => {
                     let expected = known.expect("matching signature requires a memo entry");
                     let touched = if promote_body {
@@ -792,14 +1096,14 @@ impl GuideReader {
                         signature
                     };
                     if let Some(document) =
-                        lock(memo).clone_if_signature(guide_id, expected, touched, memoize)
+                        lock(memo).clone_if_signature(key, expected, touched, memoize)
                     {
                         return Ok(Some(document));
                     }
                     // A body already validated for this signature can seed the small summary.
                     let body = (mode == CacheRead::Summary)
                         .then(|| {
-                            lock(&self.memo).clone_if_signature(guide_id, expected, expected, false)
+                            lock(&self.memo).clone_if_signature(key, expected, expected, false)
                         })
                         .flatten();
                     match body {
@@ -811,19 +1115,29 @@ impl GuideReader {
                     }
                 }
                 Some(payload) => {
+                    if let Some(record) = &edition {
+                        if record["bodySha256"].as_str()
+                            != Some(&format!("{:x}", Sha256::digest(payload)))
+                        {
+                            return Err(GuideError::cache("已发布正文校验失败"));
+                        }
+                    }
                     let parsed: Value = serde_json::from_slice(payload).map_err(|_| {
-                        lock(memo).remove(guide_id);
+                        lock(memo).remove(key);
                         GuideError::cache("cached guide could not be read")
                     })?;
                     match self.validate_cached_document(guide_id, &parsed) {
                         Ok(document) => document,
                         Err(error) => {
-                            lock(memo).remove(guide_id);
+                            lock(memo).remove(key);
                             return Err(error);
                         }
                     }
                 }
             };
+            if let Some(record) = immutable {
+                document["publicationId"] = record["publicationId"].clone();
+            }
             let (document, bytes) = if mode == CacheRead::Summary {
                 let document = summary_document(&document);
                 let bytes = serde_json::to_vec(&document)
@@ -847,7 +1161,7 @@ impl GuideReader {
                     return Ok(Some(document));
                 }
                 lock(memo).insert(
-                    guide_id,
+                    key,
                     MemoEntry {
                         signature: touched,
                         document: document.clone(),
@@ -1006,6 +1320,14 @@ impl GuideReader {
         }))
     }
 
+    fn has_legacy_body(&self, guide: &str) -> Result<bool, GuideError> {
+        match fs::symlink_metadata(self.cache_path(guide)) {
+            Ok(m) if m.is_file() => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            _ => Err(GuideError::cache("原指南缓存异常，无法确认离线版本")),
+        }
+    }
+
     fn cache_path(&self, guide_id: &str) -> PathBuf {
         self.cache_directory.join(format!("{guide_id}.json"))
     }
@@ -1048,10 +1370,14 @@ impl GuideReader {
         if *lock(&self.generation) != expected_generation {
             return Ok(());
         }
-        self.write_cache_unlocked(document)
+        self.write_cache_unlocked(document, false).map(|_| ())
     }
 
-    fn write_cache_unlocked(&self, document: &Value) -> Result<(), GuideError> {
+    fn write_cache_unlocked(
+        &self,
+        document: &Value,
+        publish: bool,
+    ) -> Result<Option<String>, GuideError> {
         let mut payload = serde_json::to_vec(document)
             .map_err(|_| GuideError::cache("cached guide could not be encoded"))?;
         payload.push(b'\n');
@@ -1151,7 +1477,7 @@ impl GuideReader {
         }
         lock(&self.summaries).remove(document["guideId"].as_str().unwrap());
         self.prune_to_quota_locked(document["guideId"].as_str());
-        Ok(())
+        Ok(publish.then(|| format!("{:x}", Sha256::digest(&payload))))
     }
 
     fn managed_entries_locked(&self) -> Result<Vec<GuideDiskEntry>, GuideError> {
@@ -1229,6 +1555,10 @@ struct GuideDiskEntry {
     size: u64,
     modified_seconds: i64,
     modified_nanoseconds: i64,
+}
+
+fn publication_error(error: io::Error) -> GuideError {
+    GuideError::cache(format!("指南来源版本记录失败：{error}"))
 }
 
 fn document_image_urls(document: &Value) -> Result<HashSet<String>, GuideError> {
@@ -1735,14 +2065,14 @@ mod tests {
         let reader = GuideReader::with_fetcher(directory.path(), |_, _, _| unreachable!(), || 1);
         let images = GuideImageCache::new(directory.0.join("images"));
         let mut document = summary_fixture("1");
-        reader.write_cache_unlocked(&document).unwrap();
+        reader.write_cache_unlocked(&document, false).unwrap();
         reader.cached_summary("1", None).unwrap();
         assert_eq!(reader.validation_count.load(Ordering::Relaxed), 0);
         reader.get_cached("1").unwrap(); // Touching the body LRU does not invalidate its summary.
         reader.cached_summary("1", None).unwrap();
         assert_eq!(reader.validation_count.load(Ordering::Relaxed), 0);
         document["title"] = json!("new");
-        reader.write_cache_unlocked(&document).unwrap();
+        reader.write_cache_unlocked(&document, false).unwrap();
         assert!(lock(&reader.summaries).is_empty());
         assert_eq!(
             reader.cached_summary("1", None).unwrap().unwrap()["title"],
@@ -1751,7 +2081,7 @@ mod tests {
         reader.remove_offline_guide("1", &images).unwrap();
         assert!(lock(&reader.summaries).is_empty());
         assert!(reader.cached_summary("1", None).unwrap().is_none());
-        reader.write_cache_unlocked(&document).unwrap();
+        reader.write_cache_unlocked(&document, false).unwrap();
         reader.cached_summary("1", None).unwrap();
         reader.clear_guide_cache().unwrap();
         assert!(lock(&reader.summaries).is_empty());
@@ -1807,20 +2137,20 @@ mod tests {
         let mut document = json!({"schemaVersion": 2, "offline": true, "guideId": "1", "title": "Old", "author": "A", "fetchedAt": 1,
             "sourceUrl": "https://steamcommunity.com/sharedfiles/filedetails/?id=1&l=schinese",
             "sections": [{"id": "1", "title": "Chapter", "html": "<p>old body</p>"}]});
-        reader.write_cache_unlocked(&document).unwrap();
+        reader.write_cache_unlocked(&document, false).unwrap();
         let path = reader.cache_path("1");
         let original = fs::read(&path).unwrap();
         assert_eq!(reader.get_cached("1").unwrap().unwrap()["title"], "Old");
         document["title"] = json!("New");
         reader.fail_publish_sync.store(true, Ordering::Relaxed);
-        assert!(reader.write_cache_unlocked(&document).is_err());
+        assert!(reader.write_cache_unlocked(&document, false).is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(reader.get_cached("1").unwrap().unwrap()["title"], "Old");
         document["guideId"] = json!("2");
         document["sourceUrl"] =
             json!("https://steamcommunity.com/sharedfiles/filedetails/?id=2&l=schinese");
         reader.fail_publish_sync.store(true, Ordering::Relaxed);
-        assert!(reader.write_cache_unlocked(&document).is_err());
+        assert!(reader.write_cache_unlocked(&document, false).is_err());
         assert!(!reader.cache_path("2").exists());
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }

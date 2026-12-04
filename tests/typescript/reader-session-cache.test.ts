@@ -67,6 +67,65 @@ function backend(overrides: Partial<ReaderSessionBackend> = {}) {
 }
 
 describe("ReaderSessionCache", () => {
+  it("rejects a late receipt from a previous navigation without letting its cleanup cancel the new one", async () => {
+    const target = { appId: identity.appId, guideId: "heybox-249c72219fed" };
+    const oldId = "a".repeat(32);
+    const newId = "b".repeat(32);
+    let body = {
+      ...guide("East"),
+      guideId: target.guideId,
+      publicationId: oldId,
+    };
+    const check = vi.fn(async () => body.publicationId);
+    const fetch = vi.fn(async () => body);
+    const cache = new ReaderSessionCache(
+      backend({ getGuide: fetch, getGuidePublication: check }),
+    );
+    await cache.load(target);
+    const earlierCheck = deferred<string>();
+    check.mockImplementationOnce(() => earlierCheck.promise);
+    const earlierOpen = cache.load(target);
+    body = { ...body, title: "West", publicationId: newId };
+    cache.invalidateOpen(target); // The player navigates to the same article again.
+    const newOpen = cache.load(target);
+    cache.invalidateOpen(target, earlierOpen); // The old page unmounts after navigation.
+    expect((await newOpen).guide.title).toBe("West");
+    earlierCheck.resolve(oldId);
+    await expect(earlierOpen).rejects.toThrow("打开请求已过期");
+    expect((await cache.load(target)).guide.title).toBe("West");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["force", "clear"])(
+    "supersedes both subscribers when a %s takes precedence",
+    async (change) => {
+      const target = { appId: identity.appId, guideId: "heybox-249c72219fed" };
+      let body = {
+        ...guide("East"),
+        guideId: target.guideId,
+        publicationId: "a".repeat(32),
+      };
+      const check = vi.fn(async () => body.publicationId);
+      const fetch = vi.fn(async () => body);
+      const cache = new ReaderSessionCache(
+        backend({ getGuide: fetch, getGuidePublication: check }),
+      );
+      await cache.load(target);
+      const late = deferred<string>();
+      check.mockImplementationOnce(() => late.promise);
+      const old = cache.load(target);
+      expect(cache.load(target)).toBe(old);
+      if (change === "clear") cache.clear();
+      body = { ...body, title: "West", publicationId: "b".repeat(32) };
+      const fresh = cache.load(target, { forceRefresh: change === "force" });
+      expect(cache.load(target)).toBe(fresh);
+      expect((await fresh).guide).toBe(body);
+      late.resolve("a".repeat(32));
+      await expect(old).rejects.toThrow("打开请求已过期");
+      expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("adopts committed bodies without losing in-flight positions or resurrecting stale preloads", async () => {
     const preload = deferred<DownloadedGuide | null>();
     const save = deferred<ReaderPosition>();

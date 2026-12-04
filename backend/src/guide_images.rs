@@ -6,7 +6,7 @@ use base64::Engine as _;
 use image::{AnimationDecoder, ImageDecoder, ImageFormat, ImageReader, Limits};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, FileTimes, OpenOptions};
@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use url::Url;
+
+mod refresh;
+pub(crate) use refresh::StagedImages;
 
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_DISK_BYTES: usize = 128 * 1024 * 1024;
@@ -191,12 +194,33 @@ impl GuideImageCache {
     }
 
     fn build(cache_directory: PathBuf, fetcher: Arc<Fetcher>, limits: ImageLimits) -> Self {
+        let cache = Self::without_pruning(cache_directory, fetcher, limits);
+        {
+            let _disk = lock(&cache.disk_lock);
+            cache.prune_to_quota_locked();
+        }
+        cache
+    }
+
+    pub(crate) fn for_local_import(directory: PathBuf) -> Self {
+        Self::without_pruning(
+            directory,
+            Arc::new(|_, _, _| Err(ImageError::download("本地导入不使用网络"))),
+            ImageLimits::default(),
+        )
+    }
+
+    fn without_pruning(
+        cache_directory: PathBuf,
+        fetcher: Arc<Fetcher>,
+        limits: ImageLimits,
+    ) -> Self {
         let disk_limit = read_bounded_regular_file(&cache_directory.join("quota.json"), 128, None)
             .ok()
             .and_then(|(body, _)| serde_json::from_slice::<u64>(&body?).ok())
             .filter(|bytes| valid_disk_limit(*bytes))
             .unwrap_or(limits.max_disk_bytes as u64);
-        let cache = Self {
+        Self {
             cache_directory,
             fetcher,
             limits,
@@ -209,12 +233,7 @@ impl GuideImageCache {
             validation_reads: AtomicU64::new(0),
             #[cfg(test)]
             validation_decodes: AtomicU64::new(0),
-        };
-        {
-            let _disk = lock(&cache.disk_lock);
-            cache.prune_to_quota_locked();
         }
-        cache
     }
 
     pub fn get(&self, url: &str, allow_download: bool) -> Result<Option<Value>, ImageError> {
@@ -233,18 +252,49 @@ impl GuideImageCache {
         Ok(self.is_downloaded_locked(&url))
     }
 
-    /// Keep checked images on disk until the caller publishes the corresponding body.
+    /// Keep checked images on disk until publication. Only enrolled imports
+    /// need the digest of each validated file.
     pub(crate) fn downloaded_guard(
         &self,
-        urls: &std::collections::HashSet<String>,
-    ) -> Result<MutexGuard<'_, ()>, ImageError> {
+        urls: &HashSet<String>,
+        publish: bool,
+    ) -> Result<(MutexGuard<'_, ()>, BTreeMap<String, String>), ImageError> {
         let guard = lock(&self.disk_lock);
+        let mut manifest = BTreeMap::new();
         for url in urls {
-            if !self.is_downloaded_locked(&canonical_image_url(url)?) {
+            let url = canonical_image_url(url)?;
+            if publish {
+                let (name, sha) = self
+                    .publication_image(&url)
+                    .ok_or_else(|| ImageError::download("缺少发布所需的离线图片"))?;
+                manifest.insert(name, sha);
+            } else if !self.is_downloaded_locked(&url) {
                 return Err(ImageError::download("图片尚未完整离线，未替换原指南"));
             }
         }
-        Ok(guard)
+        Ok((guard, manifest))
+    }
+
+    fn publication_image(&self, url: &str) -> Option<(String, String)> {
+        if !safe_directory(&self.cache_directory) {
+            return None;
+        }
+        self.candidate_paths(url)
+            .into_iter()
+            .filter(|(_, path)| offline_path(path))
+            .find_map(|(mime, path)| {
+                let (Some(bytes), _) =
+                    read_bounded_regular_file(&path, self.limits.max_image_bytes as u64, None)
+                        .ok()?
+                else {
+                    return None;
+                };
+                let image = self.validate(mime, bytes).ok()?;
+                Some((
+                    path.file_name()?.to_str()?.to_owned(),
+                    format!("{:x}", Sha256::digest(&image.body)),
+                ))
+            })
     }
 
     fn is_downloaded_locked(&self, url: &str) -> bool {
@@ -306,13 +356,18 @@ impl GuideImageCache {
             return Err(ImageError::validation("图片额度需在 64 MiB 到 8 GiB 之间"));
         }
         {
+            let _scope = crate::guide_sources::Scope::lock(&self.cache_directory)
+                .map_err(image_write_error)?;
             let _disk = lock(&self.disk_lock);
+            let published = crate::edition_files::image_usage(&self.cache_directory)
+                .map_err(image_write_error)?;
             let pinned = self
                 .managed_entries_locked()
                 .iter()
                 .filter(|entry| offline_path(&entry.path))
                 .map(|entry| entry.size)
-                .sum::<u64>();
+                .sum::<u64>()
+                .saturating_add(published.bytes);
             if pinned > bytes {
                 return Err(ImageError::download(
                     "新额度小于已下载图片用量，请先删除不需要的指南",
@@ -331,6 +386,37 @@ impl GuideImageCache {
             self.prune_to_quota_locked();
         }
         Ok(self.stats())
+    }
+
+    /// Remove only formerly pinned URLs proven unreferenced by guide retirement.
+    pub(crate) fn retire_pins(&self, urls: &HashSet<String>) -> Result<(), ImageError> {
+        if urls.is_empty() {
+            return Ok(());
+        }
+        let _disk = lock(&self.disk_lock);
+        match fs::symlink_metadata(&self.cache_directory) {
+            Ok(metadata) if metadata.is_dir() => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            _ => return Err(ImageError::download("旧图片目录不可用")),
+        }
+        for url in urls {
+            let canonical = canonical_image_url(url)?;
+            for (_, path) in self
+                .candidate_paths(&canonical)
+                .into_iter()
+                .filter(|(_, path)| offline_path(path))
+            {
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        lock(&self.validated).remove(&path);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(image_write_error(e)),
+                }
+            }
+            lock(&self.state).cache.remove(&canonical);
+        }
+        sync_directory(&self.cache_directory).map_err(image_write_error)
     }
 
     /// The caller holds the body/staging locks and includes every live and pending guide.
@@ -498,11 +584,13 @@ impl GuideImageCache {
             let _disk = lock(&self.disk_lock);
             self.managed_entries_locked()
         };
+        let published = crate::edition_files::image_usage(&self.cache_directory).ok();
+        let published_bytes = published.as_ref().map_or(0, |usage| usage.bytes);
         json!({
-            "diskBytes": entries.iter().map(|entry| entry.size).sum::<u64>(),
-            "diskLimitBytes": self.disk_limit.load(Ordering::Relaxed),
-            "offlineBytes": entries.iter().filter(|entry| offline_path(&entry.path)).map(|entry| entry.size).sum::<u64>(),
-            "files": entries.len() as u64,
+            "diskBytes": entries.iter().map(|entry| entry.size).sum::<u64>().saturating_add(published_bytes),
+            "diskLimitBytes": self.refresh_quota(),
+            "offlineBytes": entries.iter().filter(|entry| offline_path(&entry.path)).map(|entry| entry.size).sum::<u64>().saturating_add(published_bytes),
+            "files": (entries.len() as u64).saturating_add(published.map_or(0, |usage| usage.files)),
             "memoryBytes": memory_bytes,
             "memoryEntries": memory_entries,
             "memoryLimitBytes": self.limits.max_memory_bytes as u64,
@@ -607,9 +695,6 @@ impl GuideImageCache {
                 "图片离线额度已满，请在 GRIP 高级选项中增加额度或删除不需要的指南",
             )
         };
-        if value.body.len() as u64 > self.disk_limit.load(Ordering::Relaxed) {
-            return Err(capacity_error());
-        }
         let digest = cache_digest(url);
         let extension = extension_for_mime(&value.mime_type).unwrap();
         let prefix = if offline { "offline-" } else { "" };
@@ -621,7 +706,15 @@ impl GuideImageCache {
             .into_iter()
             .filter_map(|(_, path)| path.file_name().map(|name| name.to_owned()))
             .collect::<Vec<_>>();
+        // The fetch is complete. Keep actual image replacement outside another
+        // process's validation-to-publication window.
+        let _publication =
+            crate::guide_sources::Scope::lock(&self.cache_directory).map_err(image_write_error)?;
         let _disk = lock(&self.disk_lock);
+        let limit = self.refresh_quota();
+        if value.body.len() as u64 > limit {
+            return Err(capacity_error());
+        }
         {
             let state = lock(&self.state);
             if state.generation != generation || state.clearing {
@@ -644,17 +737,23 @@ impl GuideImageCache {
                 &right.path,
             ))
         });
-        let mut total = entries.iter().map(|entry| entry.size).sum::<u64>();
+        let published =
+            crate::edition_files::image_usage(&self.cache_directory).map_err(image_write_error)?;
+        let mut total = entries
+            .iter()
+            .map(|entry| entry.size)
+            .sum::<u64>()
+            .saturating_add(published.bytes);
         let wanted = value.body.len() as u64;
         entries.retain(|entry| !offline_path(&entry.path));
         if total
             .saturating_sub(entries.iter().map(|entry| entry.size).sum::<u64>())
             .saturating_add(wanted)
-            > self.disk_limit.load(Ordering::Relaxed)
+            > limit
         {
             return Err(capacity_error());
         }
-        while total.saturating_add(wanted) > self.disk_limit.load(Ordering::Relaxed) {
+        while total.saturating_add(wanted) > limit {
             if entries.is_empty() {
                 return Err(capacity_error());
             }
@@ -730,6 +829,9 @@ impl GuideImageCache {
     }
 
     fn prune_to_quota_locked(&self) {
+        let Ok(published) = crate::edition_files::image_usage(&self.cache_directory) else {
+            return;
+        };
         let mut entries = self.managed_entries_locked();
         entries.sort_by(|left, right| {
             (left.modified_seconds, left.modified_nanoseconds, &left.path).cmp(&(
@@ -738,7 +840,11 @@ impl GuideImageCache {
                 &right.path,
             ))
         });
-        let mut total = entries.iter().map(|entry| entry.size).sum::<u64>();
+        let mut total = entries
+            .iter()
+            .map(|entry| entry.size)
+            .sum::<u64>()
+            .saturating_add(published.bytes);
         let mut retained = Vec::with_capacity(entries.len());
         for entry in entries {
             if entry.size > self.limits.max_image_bytes as u64
@@ -751,7 +857,8 @@ impl GuideImageCache {
                 retained.push(entry);
             }
         }
-        while total > self.disk_limit.load(Ordering::Relaxed) && !retained.is_empty() {
+        let limit = self.refresh_quota();
+        while total > limit && !retained.is_empty() {
             let entry = retained.remove(0);
             if fs::remove_file(&entry.path).is_ok() {
                 total = total.saturating_sub(entry.size);

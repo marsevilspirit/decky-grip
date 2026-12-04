@@ -1,3 +1,4 @@
+import type { DownloadedGuide } from "./types";
 import { ReaderAnchorIndex } from "./anchor";
 import type { ReaderImageCacheControl } from "./image-cache-control";
 import type { ReaderImageHydrator } from "./image-hydrator";
@@ -49,9 +50,10 @@ export class ReaderViewport {
     private readonly cacheControl: ReaderImageCacheControl,
     private readonly onSnapshot: (snapshot: ReaderViewportSnapshot) => void,
     private readonly onLayout: () => void,
+    guide?: Pick<DownloadedGuide, "guideId" | "publicationId">,
   ) {
     this.anchors = new ReaderAnchorIndex(content);
-    hydrator.releaseImages();
+    hydrator.beginDocument(guide);
     this.intersection =
       typeof IntersectionObserver === "undefined"
         ? null

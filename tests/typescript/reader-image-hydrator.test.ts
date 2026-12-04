@@ -106,6 +106,42 @@ describe("reader image hydration", () => {
     hydrator.clear();
   });
 
+  it("only shares warmed pixels within the same guide and publication", async () => {
+    vi.spyOn(HTMLImageElement.prototype, "decode").mockResolvedValue();
+    const url = "https://a/first";
+    const first = {
+      ...preloadGuide,
+      publicationId: "a".repeat(32),
+      sections: preloadGuide.sections.slice(0, 1),
+    };
+    const next = { ...first, publicationId: "b".repeat(32) };
+    const other = { ...next, guideId: "2" };
+    const fetch = vi.fn<GuideImageFetcher>(async () => cached);
+    let count = 0;
+    const hydrator = new ReaderImageHydrator(
+      fetch,
+      1,
+      () => `blob:${++count}`,
+      vi.fn(),
+    );
+    await hydrator.preloadGuide(first, null, () => true);
+    for (const [i, guide] of [first, next, other].entries()) {
+      hydrator.beginDocument(guide);
+      const visible = image(url);
+      hydrator.hydrateImages([visible]);
+      await vi.waitFor(() => expect(visible.src).toBe(`blob:${i + 1}`));
+    }
+    expect(fetch.mock.calls).toEqual(
+      [first, next, other].map((guide) => [
+        url,
+        false,
+        guide.guideId,
+        guide.publicationId,
+      ]),
+    );
+    hydrator.clear();
+  });
+
   it("keeps the same byte limit and protects the nearest preloaded image from later preloads", async () => {
     vi.spyOn(HTMLImageElement.prototype, "decode").mockResolvedValue();
     const fetch = vi.fn(async () => cached);

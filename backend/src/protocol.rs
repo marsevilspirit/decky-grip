@@ -120,6 +120,7 @@ pub(crate) fn dispatch(
             })
             .collect())
         }
+        "reader_positions.forget" => reader_store.forget(guide_key_param(params)?),
         "reader_positions.get" => reader_store.get(guide_key_param(params)?),
         "reader_positions.save" => {
             let object = params_with_fields(

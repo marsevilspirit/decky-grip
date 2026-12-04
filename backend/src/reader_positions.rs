@@ -54,6 +54,21 @@ pub(super) struct ReaderHistoryEntry {
 }
 
 impl ReaderDocument {
+    fn apps(&self, key: &str) -> Vec<String> {
+        let (app, id) = key.split_once(':').expect("validated reader key");
+        let mut apps: Vec<_> = self
+            .positions
+            .keys()
+            .filter_map(|key| {
+                let (owner, guide) = key.split_once(':')?;
+                (id == guide && owner != app).then(|| owner.to_owned())
+            })
+            .collect();
+        apps.push(app.to_owned());
+        apps.sort_unstable();
+        apps
+    }
+
     fn next_updated_at_ms(&self) -> Result<u64, StoreError> {
         Ok(self
             .positions
@@ -208,12 +223,85 @@ impl ReaderPositionStore {
             .unwrap_or(Value::Null))
     }
 
+    /// The v2 pointer is the only commit point. Hold existing membership stable
+    /// through the callback without creating a row or moving the reader's bookmark.
+    pub(super) fn with_existing_apps<T>(
+        &self,
+        key: &str,
+        publish: impl FnOnce(Vec<String>) -> T,
+    ) -> Result<T, StoreError> {
+        validate_guide_key(key)?;
+        let _lock = acquire_store_lock(&self.path)
+            .map_err(|_| StoreError::Storage("could not lock reader_positions.json"))?;
+        let document = self.read_document()?;
+        if !document.positions.contains_key(key) {
+            return Err(StoreError::Validation(
+                "请先将指南关联到当前游戏，再刷新离线图文",
+            ));
+        }
+        Ok(publish(document.apps(key)))
+    }
+
+    pub(super) fn import_apps(&self, key: &str) -> Result<Vec<String>, StoreError> {
+        validate_guide_key(key)?;
+        Ok(self.read_document()?.apps(key))
+    }
+
+    pub(super) fn forget(&self, key: &str) -> Result<Value, StoreError> {
+        validate_guide_key(key)?;
+        let (app, id) = key.split_once(':').expect("validated reader key");
+        let publication = crate::guide_sources::Publication::lock(&self.path, id, false)
+            .map_err(|_| StoreError::Storage("could not lock guide publication"))?;
+        let _lock = acquire_store_lock(&self.path)
+            .map_err(|_| StoreError::Storage("could not lock reader_positions.json"))?;
+        let mut document = self.read_document()?;
+        let removed = document.positions.remove(key).is_some();
+        if let Some(publication) = &publication {
+            publication
+                .forget(app, id, removed, |owner| {
+                    document.positions.contains_key(&format!("{owner}:{id}"))
+                })
+                .map_err(|_| StoreError::Storage("could not revoke guide association"))?;
+        }
+        if removed {
+            self.write_atomic(&document)?;
+        }
+        Ok(json!({"removed":removed}))
+    }
+
     /// Associate a published guide without overwriting a concurrently saved reading position.
     pub(super) fn touch(&self, guide_key: &str) -> Result<Value, StoreError> {
+        self.touch_with_apps(guide_key, false)
+            .map(|(position, _)| position)
+    }
+
+    pub(super) fn touch_with_apps(
+        &self,
+        guide_key: &str,
+        collect: bool,
+    ) -> Result<(Value, Vec<String>), StoreError> {
+        self.associate(guide_key, collect, false)
+    }
+
+    pub(super) fn link_if_missing(&self, guide_key: &str) -> Result<(), StoreError> {
+        self.associate(guide_key, false, true).map(|_| ())
+    }
+
+    fn associate(
+        &self,
+        guide_key: &str,
+        collect: bool,
+        only_new: bool,
+    ) -> Result<(Value, Vec<String>), StoreError> {
         validate_guide_key(guide_key)?;
         let _lock = acquire_store_lock(&self.path)
             .map_err(|_| StoreError::Storage("could not lock reader_positions.json"))?;
         let mut document = self.read_document()?;
+        if only_new {
+            if let Some(position) = document.positions.get(guide_key) {
+                return Ok((reader_position_value(position), Vec::new()));
+            }
+        }
         let updated_at_ms = document.next_updated_at_ms()?;
         let position = document
             .positions
@@ -231,7 +319,14 @@ impl ReaderPositionStore {
             return Err(StoreError::Storage("reader position limit reached"));
         }
         self.write_atomic(&document)?;
-        Ok(result)
+        Ok((
+            result,
+            if collect {
+                document.apps(guide_key)
+            } else {
+                Vec::new()
+            },
+        ))
     }
 
     pub(super) fn recent(
@@ -329,11 +424,16 @@ impl ReaderPositionStore {
         ) {
             return Ok(json!({"backup": null, "repaired": false}));
         }
+        let scope = crate::guide_sources::Scope::lock(&self.path)
+            .map_err(|_| StoreError::Storage("could not lock guide publications"))?;
         let _lock = acquire_store_lock(&self.path)
             .map_err(|_| StoreError::Storage("could not lock reader_positions.json"))?;
         if self.read_document().is_ok() {
             return Ok(json!({"backup": null, "repaired": false}));
         }
+        scope
+            .revoke_all()
+            .map_err(|_| StoreError::Storage("could not revoke guide publications"))?;
         let backup = backup_corrupt_file(&self.path)
             .map_err(|_| StoreError::Storage("could not back up corrupt reader_positions.json"))?;
         self.write_atomic(&ReaderDocument::default())?;

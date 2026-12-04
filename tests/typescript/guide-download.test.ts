@@ -14,6 +14,7 @@ vi.mock("../../src/backend", () => ({
   commitImportedGuide: vi.fn(),
   discardGuide: vi.fn(),
   downloadGuideImage: vi.fn(),
+  refreshGuideImage: vi.fn(),
   captureHeybox: vi.fn(),
   cancelHeyboxCapture: vi.fn(),
 }));
@@ -164,3 +165,41 @@ it("propagates association errors instead of claiming import success", async () 
     "imported",
   );
 });
+
+it.each([true, false])(
+  "uses a token-bound image request only when the prepared update requires it (%s)",
+  async (managed) => {
+    const url = "https://imgheybox.max-c.com/bbs/same.webp";
+    vi.mocked(backend.prepareImportedGuide).mockResolvedValue({
+      guide: {
+        ...guide,
+        sections: [
+          {
+            id: "1",
+            title: "正文",
+            html: `<img data-grip-image-url="${url}">`,
+          },
+        ],
+      },
+      token: "edition-token",
+      ...(managed ? { refreshImages: true } : {}),
+    });
+    vi.mocked(backend.refreshGuideImage).mockResolvedValue({ saved: true });
+    await downloadGuide(identity, undefined, undefined, true);
+    expect(backend.prepareImportedGuide).toHaveBeenCalledExactlyOnceWith(
+      rendered,
+      true,
+    );
+    if (managed) {
+      expect(backend.refreshGuideImage).toHaveBeenCalledExactlyOnceWith(
+        identity.guideId,
+        "edition-token",
+        url,
+      );
+      expect(backend.downloadGuideImage).not.toHaveBeenCalled();
+    } else {
+      expect(backend.downloadGuideImage).toHaveBeenCalledExactlyOnceWith(url);
+      expect(backend.refreshGuideImage).not.toHaveBeenCalled();
+    }
+  },
+);

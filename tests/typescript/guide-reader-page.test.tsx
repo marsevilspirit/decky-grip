@@ -357,6 +357,7 @@ describe("GuideReaderPage position lifecycle", () => {
     fetchImage: GuideImageFetcher,
     scrollHeight: number,
     options: {
+      rerender?: boolean;
       identity?: GuideIdentity | null;
       imageHydrator?: ReaderImageHydrator;
       downloads?: GuideDownloadTasks;
@@ -367,9 +368,11 @@ describe("GuideReaderPage position lifecycle", () => {
       performance?: ReaderPerformanceTracker;
     } = {},
   ): Promise<HTMLElement> => {
-    container = document.createElement("div");
-    document.body.append(container);
-    root = createRoot(container);
+    if (!options.rerender) {
+      container = document.createElement("div");
+      document.body.append(container);
+      root = createRoot(container);
+    }
     await act(async () => {
       root?.render(
         <GuideReaderPage
@@ -395,7 +398,7 @@ describe("GuideReaderPage position lifecycle", () => {
       );
       await Promise.resolve();
     });
-    const scroller = container.querySelector<HTMLElement>(
+    const scroller = container!.querySelector<HTMLElement>(
       '[aria-label="指南正文"]',
     );
     if (!scroller) {
@@ -503,6 +506,135 @@ describe("GuideReaderPage position lifecycle", () => {
       [identity, false],
     ]);
     expect(container!.textContent).toContain("请先按下载到 GRIP");
+  });
+
+  it.each([undefined, "a".repeat(32)])(
+    "checks a retained Heybox article (%s) before reopening its text or images",
+    async (oldEdition) => {
+      const target = { appId: "123", guideId: "heybox-249c72219fed" };
+      const url = "https://imgheybox.max-c.com/reopen.png";
+      const article = (route: string, publicationId?: string) => ({
+        ...guideFixture(),
+        guideId: target.guideId,
+        publicationId,
+        sections: [
+          {
+            id: "1",
+            title: "路线",
+            html: `<p>${route}</p><img data-grip-image-url="${url}">`,
+          },
+        ],
+      });
+      const east = article("东侧阶梯", oldEdition);
+      const west = article("西侧坡道", "b".repeat(32));
+      let live = east;
+      const getGuide = vi.fn(async () => live);
+      const getGuidePublication = vi.fn(async () => live.publicationId ?? null);
+      const cache = new ReaderSessionCache({
+        getGuide,
+        getGuidePublication,
+        getCachedGuide: async () => live,
+        getReaderPosition: async () => null,
+        saveReaderPosition: async () => savedPosition,
+      });
+      const image = vi.fn(async () => ({
+        mimeType: "image/png",
+        base64: "aW1hZ2U=",
+        fromCache: true,
+        width: 1,
+        height: 1,
+      }));
+      let urls = 0;
+      const options = {
+        identity: target,
+        imageHydrator: new ReaderImageHydrator(
+          image,
+          1,
+          () => `blob:test-${++urls}`,
+          () => {},
+        ),
+      };
+      let scroller = await mount(cache, image, 3000, options);
+      await flushMicrotasks();
+      expect(scroller.textContent).toContain("东侧阶梯");
+      expect(scroller.querySelector("img")?.src).toBe("blob:test-1");
+      await unmount();
+      await mount(cache, image, 3000, options);
+      await flushMicrotasks();
+      expect(getGuide).toHaveBeenCalledTimes(1);
+      expect(image).toHaveBeenCalledTimes(1);
+      await unmount();
+
+      live = west;
+      let release!: (id: string) => void;
+      getGuidePublication.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
+      // Without the receipt the reopened page must not mount the previous article.
+      await expect(mount(cache, image, 3000, options)).rejects.toThrow(
+        "reader scroller did not mount",
+      );
+      expect(container!.textContent).not.toContain("东侧阶梯");
+      expect(container!.querySelector("img")).toBeNull();
+      await act(async () => release(west.publicationId!));
+      await flushMicrotasks();
+      scroller = container!.querySelector('[aria-label="指南正文"]')!;
+      expect(scroller.textContent).toContain("西侧坡道");
+      expect(scroller.textContent).not.toContain("东侧阶梯");
+      expect(image).toHaveBeenLastCalledWith(
+        url,
+        false,
+        target.guideId,
+        west.publicationId,
+      );
+      expect(scroller.querySelector("img")?.src).toBe("blob:test-2");
+      expect(getGuide).toHaveBeenCalledTimes(2);
+      await unmount();
+
+      getGuidePublication.mockRejectedValue(
+        new Error("已撤销当前游戏的阅读权限"),
+      );
+      await expect(mount(cache, image, 3000, options)).rejects.toThrow(
+        "reader scroller did not mount",
+      );
+      expect(container!.textContent).toContain("已撤销当前游戏的阅读权限");
+      expect(container!.textContent).not.toContain("西侧坡道");
+      expect(container!.querySelector("img")).toBeNull();
+      expect(getGuide).toHaveBeenCalledTimes(2);
+      expect(image).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("does not keep another game's open article when the route switches to the same guide", async () => {
+    const target = { appId: "123", guideId: "heybox-249c72219fed" };
+    const guide = {
+      ...guideFixture(),
+      guideId: target.guideId,
+      publicationId: "a".repeat(32),
+    };
+    const cache = new ReaderSessionCache({
+      getGuide: async () => guide,
+      getCachedGuide: async () => guide,
+      getGuidePublication: async (_guide, app) => {
+        if (app !== target.appId) throw Error("本游戏无权阅读");
+        return guide.publicationId;
+      },
+      getReaderPosition: async () => null,
+      saveReaderPosition: async () => savedPosition,
+    });
+    await mount(cache, async () => null, 3000, { identity: target });
+    expect(container!.textContent).toContain("重复锚点");
+    await expect(
+      mount(cache, async () => null, 3000, {
+        rerender: true,
+        identity: { ...target, appId: "456" },
+      }),
+    ).rejects.toThrow("reader scroller did not mount");
+    expect(container!.textContent).not.toContain("重复锚点");
+    expect(container!.textContent).toContain("本游戏无权阅读");
   });
 
   it("reuses image URLs when the reader closes and reopens with its shared hydrator", async () => {
@@ -1967,6 +2099,7 @@ describe("GuideReaderPage position lifecycle", () => {
     const getGuide = vi.fn(async () => guide);
     const getCachedGuide = vi.fn(async () => guide);
     const cache = new ReaderSessionCache({
+      getGuidePublication: async () => null,
       getCachedGuide,
       getGuide,
       getReaderPosition: async () => null,

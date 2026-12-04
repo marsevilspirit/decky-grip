@@ -31,6 +31,7 @@ export interface GuideImagePayload {
 }
 
 export interface GuideDownloadStatus {
+  reimportPublicationId?: string;
   state: "missing" | "partial" | "complete";
   completed: number;
   total: number;
@@ -111,13 +112,28 @@ export const getGuideDownloadStatus = callable<
   GuideDownloadStatus
 >("get_guide_download_status");
 
+export const getGuidePublication = callable<
+  [guideId: string, appId: string],
+  string | null
+>("get_guide_publication");
+
+export const linkOfflineGuide = callable<
+  [guideId: string, appId: string, reimportPublicationId?: string],
+  boolean
+>("link_offline_guide");
+
 export const getGuideLibrary = callable<
   [appId: string | null],
   GuideLibraryEntry[]
 >("get_guide_library");
 
 export const getGuideImage = callable<
-  [url: string, allowDownload?: boolean],
+  [
+    url: string,
+    allowDownload?: boolean,
+    guideId?: string,
+    publicationId?: string,
+  ],
   GuideImagePayload | null
 >("get_guide_image");
 
@@ -148,7 +164,10 @@ export const stopPhoneImport = callable<[sessionId: string], void>(
   "stop_phone_import",
 );
 export const prepareImportedGuide = callable<
-  [guide: import("./import/heybox").RenderedHeyboxGuide],
+  [
+    guide: import("./import/heybox").RenderedHeyboxGuide,
+    forceRefresh?: boolean,
+  ],
   import("./reader/download").PreparedGuide
 >("prepare_imported_guide");
 export const commitGuide = callable<
@@ -162,6 +181,11 @@ export const commitImportedGuide = callable<
 export const discardGuide = callable<[guideId: string, token: string], boolean>(
   "discard_guide",
 );
+
+export const refreshGuideImage = callable<
+  [guideId: string, token: string, url: string],
+  import("./reader/download").GuideImageDownloadResult
+>("refresh_guide_image");
 
 export const downloadGuideImage = callable<
   [url: string],

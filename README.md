@@ -254,6 +254,8 @@ of silently saving partial content. Imported guides never need a browser to read
 
 Local checks and a loopback browser submission have passed; **Steam Deck CEF
 capture, real phone scanning, and offline device acceptance remain unverified**.
+When your installation has the optional Heybox edition publisher enabled, use **Update** in an already downloaded article to fetch its required images again, even if their URLs stayed the same. The previous offline edition remains available while the new one downloads. A failed or canceled refresh leaves it available. After a successful update, explicitly prepare Decky AI cards again for each game that needs them. To use an existing offline copy with a second game, select that game in the Heybox import dialog and choose **关联并阅读离线版** to open it immediately. A subsequent update includes the new game in the edition used by Decky AI. If all games have unlinked and the guide was withdrawn, use **关联本游戏以重新下载** and then confirm a new download. Reading resumes after it succeeds.
+
 See [implementation and acceptance notes](docs/heybox-import.md).
 
 ## Using GRIP Reader
@@ -391,6 +393,53 @@ LRU budget, outside the 32 MiB body budget, and retain no HTML. Unchanged file
 signatures reuse summaries; changed files undergo full validation again, while
 staleness is always evaluated against the current time.
 
+### Import an edited copy of a published Heybox guide
+
+On an installation with the optional publisher enabled, a Heybox guide already
+published as a v2 edition that authorizes the current game can be updated with
+the local `bin/grip-sidecar guide-import-local` command. It publishes an
+edited offline JSON document. The game keeps using the last published guide
+while you edit your copy. A successful change includes games explicitly linked
+to that edition and preserves their reading positions. Reopen the GRIP reader
+to see the published edit. Decky AI can use the new route after the player
+explicitly prepares the new edition.
+
+From a local shell, set `positions` to the absolute path of GRIP's
+`positions.json`, `app` to the current game's decimal Steam App ID, and
+`guide` to its `heybox-…` guide ID. The following example uses `jq` to capture
+the base edition **before** editing. It creates a new working directory for
+each edit. Run it with the plugin directory as your working directory.
+
+```sh
+(
+set -e
+settings=$(dirname -- "$positions")
+base=$(jq -er --arg guide "$guide" --arg app "$app" '
+  select(.version == 2 and .state == "ready" and .guideId == $guide)
+  | select(.appIds | index($app)) | .publicationId | select(test("^[0-9a-f]{32}$"))
+' "$settings/guide-sources-v1/$guide.json")
+edit=$(mktemp -d)
+cp -- "$settings/guide-editions-v2/$guide/$base/body.json" "$edit/body.json"
+"${EDITOR:-vi}" "$edit/body.json"
+bin/grip-sidecar guide-import-local "$positions" \
+  --app-id "$app" --guide-id "$guide" --expected-publication "$base" < "$edit/body.json"
+)
+```
+
+Edit the working copy. The published directory and its images must stay
+intact. The input is a complete schema-v2 offline document up to 20 MiB with
+the same guide ID and source URL. Keep the existing offline HTML format. You
+may remove image references or reuse images from this edition; introducing a
+new image requires a normal guide update. The command reports
+`publicationId` and `changed` on success. Submitting identical bytes keeps
+the same edition. When a base is stale or a game link has been removed, check
+the current receipt and review your edit before trying again. If the process
+stops during the final switch, the receipt identifies the complete edition
+currently available. If a subsequent import reports a full image cache, restart
+the GRIP backend so its normal recovery can reclaim an unfinished edition.
+Disabling the publisher also disables this write command;
+the previous edition stays available for offline reading.
+
 Downloads and reader updates first stage a candidate body (up to 32 MiB of
 pending bodies in the backend), then save and verify all referenced images.
 Only the final commit atomically replaces the live body and its offline flag.
@@ -402,6 +451,13 @@ Successful updates reclaim obsolete offline images; other guides and active
 downloads protect their shared images. Before a new download, orphaned pins from
 older versions or a stopped backend become ordinary retry cache as well. These
 checks run on download lifecycle changes, not when opening the reader.
+
+When two games share a published Heybox guide, linking the existing offline
+copy keeps its text and images available to the second game after the first
+game is unlinked. The second game keeps its reading position. Decky AI uses
+the games authorized by the last publication. If the last signed game
+unlinks, a player can still read the linked copy in GRIP and explicitly
+refresh and prepare it for Decky AI.
 
 Images live under the guide cache's `images/` directory. Each image is limited
 to 8 MiB and a validated 8192-pixel / 16-megapixel canvas, and the Rust memory

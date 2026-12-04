@@ -110,6 +110,7 @@ const loadPublished = async () => {
   return stored.guide;
 };
 const cache = new ReaderSessionCache({
+  getGuidePublication: async () => null,
   getCachedGuide: async () => publication()?.guide ?? null,
   getGuide: loadPublished,
   getReaderPosition: async () => null,

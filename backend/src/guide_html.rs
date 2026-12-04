@@ -885,7 +885,22 @@ fn find_image_start(fragment: &str, offset: usize) -> Option<usize> {
 }
 
 pub fn localize_guide_images(fragment: &str) -> String {
+    localize_images(fragment).0
+}
+
+/// Local file publication keeps the original body bytes, so every image must
+/// survive the same transformation that renders the offline document.
+pub(crate) fn local_edition_image_urls(fragment: &str) -> Result<HashSet<String>, GuideHtmlError> {
+    let (html, complete) = localize_images(fragment);
+    if !complete {
+        return Err(GuideHtmlError::new("本地正文含无法离线显示的图片"));
+    }
+    localized_image_urls(&html)
+}
+
+fn localize_images(fragment: &str) -> (String, bool) {
     let mut parts: Vec<String> = Vec::new();
+    let mut complete = true;
     let mut offset = 0;
     loop {
         let Some(start) = find_image_start(fragment, offset) else {
@@ -908,12 +923,15 @@ pub fn localize_guide_images(fragment: &str) -> String {
             }
         }
         let Some(end) = end else {
+            complete = false;
             break;
         };
-        parts.push(localized_image_tag(&fragment[start..end]));
+        let image = localized_image_tag(&fragment[start..end]);
+        complete &= !image.is_empty();
+        parts.push(image);
         offset = end;
     }
-    parts.concat()
+    (parts.concat(), complete)
 }
 
 pub fn localized_image_urls(fragment: &str) -> Result<HashSet<String>, GuideHtmlError> {

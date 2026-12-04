@@ -29,7 +29,7 @@ function GuideSectionBody({ html }: { html: string }) {
 }
 
 interface GuideDocumentProps {
-  guide: Pick<DownloadedGuide, "guideId" | "sections">;
+  guide: Pick<DownloadedGuide, "guideId" | "publicationId" | "sections">;
   renderedSectionCount: number;
   contentRef: Ref<HTMLDivElement>;
 }
@@ -45,7 +45,11 @@ export const GuideDocument = memo(function GuideDocument({
       <style>{DOCUMENT_CSS}</style>
       <DialogBodyText
         className="grip-reader-content"
-        key={guide.guideId}
+        key={
+          guide.publicationId
+            ? `${guide.guideId}:${guide.publicationId}`
+            : guide.guideId
+        }
         ref={contentRef}
       >
         {guide.sections.slice(0, renderedSectionCount).map((section) => (

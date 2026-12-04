@@ -775,6 +775,61 @@ class PluginBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.sidecar.responses["images.download"] = RustSidecarError("image error", kind=kind)
             self.assertEqual(await plugin.download_guide_image("https://images.steamusercontent.com/a.png"), {"saved": False, "kind": kind, "error": "image error"})
 
+    async def test_refresh_uses_the_candidates_token_and_reads_only_the_named_publication(self):
+        plugin = self.plugin()
+        guide = {"guideId": "heybox-0123456789ab"}
+        self.sidecar.responses["guides.prepare_import"] = {"token": "stage", "refreshImages": True}
+        await plugin.prepare_imported_guide(guide, True)
+        self.sidecar.request.assert_called_with("guides.prepare_import", {"guide": guide, "force_refresh": True},
+                                                timeout=RustSidecar.LONG_RESPONSE_TIMEOUT_SECONDS)
+        url = "https://imgheybox.max-c.com/example.png"
+        self.sidecar.responses["guides.refresh_image"] = True
+        self.assertEqual(await plugin.refresh_guide_image(guide["guideId"], "stage", url), {"saved": True})
+        self.sidecar.request.assert_called_with("guides.refresh_image", {"guide_id": guide["guideId"], "token": "stage", "url": url},
+                                               timeout=RustSidecar.LONG_RESPONSE_TIMEOUT_SECONDS)
+        self.sidecar.responses["guides.get_published_image"] = None
+        self.assertIsNone(await plugin.get_guide_image(url, False, guide["guideId"], "a" * 32))
+        self.sidecar.request.assert_called_with("guides.get_published_image", {"guide_id": guide["guideId"], "publication_id": "a" * 32, "url": url},
+                                               timeout=RustSidecar.LONG_RESPONSE_TIMEOUT_SECONDS)
+
+        self.sidecar.request.reset_mock()
+        with self.assertRaises(ValueError):
+            await plugin.get_guide_image(url, False, guide_id=guide["guideId"])
+        self.sidecar.request.assert_not_called()
+
+    async def test_reader_publication_preserves_the_selected_game_and_rejections(self):
+        plugin = self.plugin()
+        guide_id = "heybox-249c72219fed"
+        for publication in (None, "a" * 32):
+            self.sidecar.responses["guides.get_publication"] = publication
+            self.assertEqual(await plugin.get_guide_publication(guide_id, "456"), publication)
+            self.sidecar.request.assert_called_with(
+                "guides.get_publication", {"guide_id": guide_id, "app_id": "456"},
+                timeout=RustSidecar.LONG_RESPONSE_TIMEOUT_SECONDS,
+            )
+        self.sidecar.responses["guides.get_publication"] = RustSidecarError("withdrawn", kind="cache")
+        with self.assertRaisesRegex(RustSidecarError, "withdrawn"):
+            await plugin.get_guide_publication(guide_id, "456")
+
+    async def test_linking_an_offline_copy_is_separate_from_downloading_and_preserves_failures(self):
+        plugin = self.plugin()
+        guide_id = "heybox-249c72219fed"
+        params = {"guide_id": guide_id, "app_id": "456"}
+        self.sidecar.responses["guides.link_offline"] = True
+        self.assertIs(await plugin.link_offline_guide(guide_id, "456"), True)
+        self.sidecar.request.assert_called_once_with(
+            "guides.link_offline", params, timeout=RustSidecar.LONG_RESPONSE_TIMEOUT_SECONDS,
+        )
+        token = "a" * 32
+        self.assertIs(await plugin.link_offline_guide(guide_id, "456", token), True)
+        self.sidecar.request.assert_called_with(
+            "guides.link_offline", {**params, "reimport_publication_id": token},
+            timeout=RustSidecar.LONG_RESPONSE_TIMEOUT_SECONDS,
+        )
+        self.sidecar.responses["guides.link_offline"] = RustSidecarError("edition changed", kind="cache")
+        with self.assertRaisesRegex(RustSidecarError, "edition changed"):
+            await plugin.link_offline_guide(guide_id, "456")
+
     async def test_import_commit_uses_one_rust_rpc(self):
         plugin = self.plugin()
         guide_id = "heybox-249c72219fed"

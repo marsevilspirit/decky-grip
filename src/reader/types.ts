@@ -6,6 +6,7 @@ export interface DownloadedGuideSection {
 
 export interface DownloadedGuide {
   guideId: string;
+  publicationId?: string;
   title: string;
   author: string;
   sourceUrl: string;

@@ -15,6 +15,7 @@ export type GuideImageDownloadResult =
 
 export interface PreparedGuide {
   token: string;
+  refreshImages?: boolean;
   guide: DownloadedGuide;
 }
 
@@ -45,7 +46,10 @@ export async function downloadOfflineGuide(
     ) => Promise<PreparedGuide>;
     commitGuide: (guideId: string, token: string) => Promise<DownloadedGuide>;
     discardGuide: (guideId: string, token: string) => Promise<boolean>;
-    downloadGuideImage: (url: string) => Promise<GuideImageDownloadResult>;
+    downloadGuideImage: (
+      url: string,
+      candidate: PreparedGuide,
+    ) => Promise<GuideImageDownloadResult>;
   },
   onProgress?: (progress: GuideImageDownloadProgress) => void,
   signal?: AbortSignal,
@@ -56,7 +60,7 @@ export async function downloadOfflineGuide(
     let progress: GuideImageDownloadProgress = { completed: 0, total: 0 };
     await downloadGuideImages(
       candidate.guide,
-      backend.downloadGuideImage,
+      (url) => backend.downloadGuideImage(url, candidate),
       (next) => {
         progress = next;
         onProgress?.(next);
@@ -132,7 +136,7 @@ export async function downloadGuideImages(
   signal?.throwIfAborted();
   if (completed !== urls.size) {
     throw new Error(
-      `图片仅保存 ${completed}/${urls.size}，尚未完整离线。${errorMessage}；重试会复用仍在缓存的图片。`,
+      `图片仅保存 ${completed}/${urls.size}，尚未完整离线。${errorMessage}。`,
     );
   }
 }
