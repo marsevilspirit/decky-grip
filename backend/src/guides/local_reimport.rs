@@ -1,5 +1,5 @@
 //! A local edit replaces only an already-published edition. The input never
-//! selects a filesystem path, network image, or additional authorized game.
+//! selects a filesystem path, network image, or games to authorize.
 use super::*;
 
 impl GuideReader {
@@ -96,11 +96,7 @@ impl GuideReader {
             let id = next["publicationId"].as_str().unwrap().to_owned();
             positions
                 .with_existing_apps(&key, |mut apps| {
-                    apps.retain(|id| {
-                        authorized
-                            .binary_search_by(|value| value.as_str().unwrap().cmp(id))
-                            .is_ok()
-                    });
+                    publication.publishable_apps(guide, app, &mut apps)?;
                     next["appIds"] = json!(apps);
                     publication.switch_edition(&next, installed)
                 })
