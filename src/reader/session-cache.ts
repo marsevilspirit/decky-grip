@@ -1,8 +1,13 @@
 import type { CapturedReaderPosition } from "./anchor";
 import type { DownloadedGuide, ReaderPosition } from "./types";
-import { makeGuideKey, type GuideIdentity } from "../steam/guide-key";
+import {
+  isHeyboxGuideId,
+  makeGuideKey,
+  type GuideIdentity,
+} from "../steam/guide-key";
 
 export interface ReaderSessionBackend {
+  getGuidePublication?(guideId: string, appId: string): Promise<string | null>;
   getCachedGuide(guideId: string): Promise<DownloadedGuide | null>;
   getGuide(
     identity: GuideIdentity,
@@ -37,7 +42,8 @@ export function retainGuideForStaleRefresh(
     !forceRefresh ||
     !refreshed.guide.stale ||
     !existing ||
-    existing.guide.guideId !== refreshed.guide.guideId
+    existing.guide.guideId !== refreshed.guide.guideId ||
+    existing.guide.publicationId !== refreshed.guide.publicationId
   ) {
     return refreshed;
   }
@@ -91,6 +97,7 @@ function stagedReaderPosition(
  */
 export class ReaderSessionCache {
   private readonly snapshots = new Map<string, ReaderSessionSnapshot>();
+  private readonly opens = new Map<string, object>();
   private readonly activeLoads = new Map<string, ActiveLoad>();
   private readonly activePreloads = new Map<string, ActivePreload>();
   private readonly stagedHandoffs = new Map<string, StagedHandoff>();
@@ -124,9 +131,78 @@ export class ReaderSessionCache {
     return snapshot;
   }
 
+  /** A Heybox document needs a current edition check before it can be displayed. */
+  peekForOpen(identity: GuideIdentity): ReaderSessionSnapshot | null {
+    return isHeyboxGuideId(identity.guideId) ? null : this.peek(identity);
+  }
+
   load(
     identity: GuideIdentity,
     options: ReaderSessionLoadOptions = {},
+  ): Promise<ReaderSessionSnapshot> {
+    if (isHeyboxGuideId(identity.guideId))
+      return this.openHeybox(identity, options);
+    return this.loadSession(identity, options);
+  }
+
+  private async publication(identity: GuideIdentity): Promise<string | null> {
+    if (!this.backend.getGuidePublication)
+      throw new Error("无法确认当前离线版本");
+    return this.backend.getGuidePublication(identity.guideId, identity.appId);
+  }
+
+  private async openHeybox(
+    identity: GuideIdentity,
+    options: ReaderSessionLoadOptions,
+  ): Promise<ReaderSessionSnapshot> {
+    const key = makeGuideKey(identity);
+    const request = {};
+    this.opens.set(key, request);
+    this.activePreloads.delete(key);
+    const currentPublication = async () => {
+      const id = await this.publication(identity);
+      if (this.opens.get(key) !== request) throw new Error("打开请求已过期");
+      return id;
+    };
+    try {
+      const cached = this.snapshots.get(key);
+      if (cached && !options.forceRefresh) {
+        const id = await currentPublication();
+        const current = this.snapshots.get(key);
+        if (current && (current.guide.publicationId ?? null) === id)
+          return this.reuseSnapshot(key, current);
+        if (cached.guide.publicationId && id === null)
+          throw new Error("指南发布版本已撤回");
+      }
+
+      const loaded = await this.loadSession(identity, options, true);
+      const id = await currentPublication();
+      if (
+        (loaded.guide.publicationId ?? null) !== id ||
+        this.snapshots.get(key)?.guide !== loaded.guide
+      )
+        throw new Error("指南版本已变化，请重新打开");
+      return loaded;
+    } finally {
+      if (this.opens.get(key) === request) this.opens.delete(key);
+    }
+  }
+
+  private reuseSnapshot(
+    key: string,
+    snapshot: ReaderSessionSnapshot,
+  ): ReaderSessionSnapshot {
+    this.rememberSnapshot(key, snapshot);
+    const staged = this.stagedHandoffs.get(key);
+    if (staged && snapshot.positionWarning === null)
+      this.persistStagedHandoff(key, staged, this.generation);
+    return snapshot;
+  }
+
+  private loadSession(
+    identity: GuideIdentity,
+    options: ReaderSessionLoadOptions,
+    reloadBody = false,
   ): Promise<ReaderSessionSnapshot> {
     const guideKey = makeGuideKey(identity);
     // A foreground request permanently revokes the write token of any older
@@ -134,14 +210,8 @@ export class ReaderSessionCache {
     this.activePreloads.delete(guideKey);
     const forceRefresh = options.forceRefresh ?? false;
     const cached = this.snapshots.get(guideKey);
-    if (cached && !forceRefresh) {
-      this.rememberSnapshot(guideKey, cached);
-      const staged = this.stagedHandoffs.get(guideKey);
-      if (staged && cached.positionWarning === null) {
-        this.persistStagedHandoff(guideKey, staged, this.generation);
-      }
-      return Promise.resolve(cached);
-    }
+    if (cached && !forceRefresh && !reloadBody)
+      return Promise.resolve(this.reuseSnapshot(guideKey, cached));
 
     const active = this.activeLoads.get(guideKey);
     if (active) {
@@ -149,8 +219,8 @@ export class ReaderSessionCache {
         return active.promise;
       }
       return active.promise.then(
-        () => this.load(identity, { forceRefresh: true }),
-        () => this.load(identity, { forceRefresh: true }),
+        () => this.loadSession(identity, { forceRefresh: true }),
+        () => this.loadSession(identity, { forceRefresh: true }),
       );
     }
 
@@ -173,6 +243,22 @@ export class ReaderSessionCache {
   }
 
   preload(identity: GuideIdentity): Promise<ReaderSessionSnapshot | null> {
+    const result = this.preloadSession(identity);
+    if (!isHeyboxGuideId(identity.guideId)) return result;
+    const generation = this.generation;
+    return result.then(async (snapshot) => {
+      if (!snapshot) return null;
+      const id = await this.publication(identity);
+      return generation === this.generation &&
+        id === (snapshot.guide.publicationId ?? null)
+        ? snapshot
+        : null;
+    });
+  }
+
+  private preloadSession(
+    identity: GuideIdentity,
+  ): Promise<ReaderSessionSnapshot | null> {
     const guideKey = makeGuideKey(identity);
     const cached = this.snapshots.get(guideKey);
     if (cached) {
@@ -439,12 +525,13 @@ export class ReaderSessionCache {
         this.persistStagedHandoff(guideKey, adoptedHandoff, generation);
       }
     }
-    return snapshot;
+    return isHeyboxGuideId(identity.guideId) ? this.load(identity) : snapshot;
   }
 
   clear(): void {
     this.generation += 1;
     this.snapshots.clear();
+    this.opens.clear();
     this.activeLoads.clear();
     this.activePreloads.clear();
     this.stagedHandoffs.clear();

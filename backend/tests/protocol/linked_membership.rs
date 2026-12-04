@@ -64,6 +64,46 @@ fn assert_withdrawn(client: &mut Sidecar, root: &Path, prior: &Value) {
     }
 }
 
+#[test]
+fn reopening_checks_the_current_publication_for_the_selected_game() {
+    let temp = TestDirectory::new();
+    let root = &temp.0;
+    let mut writer = Sidecar::start(root, true);
+    let mut reader = Sidecar::start(root, false);
+    let selected = |peer: &mut Sidecar, app: &str| {
+        peer.call(
+            "guides.get_publication",
+            json!({"guide_id": ID, "app_id": app}),
+        )
+    };
+
+    let unmanaged = selected(&mut reader, OWNER);
+    assert_eq!(unmanaged["ok"], true, "{unmanaged}");
+    assert!(unmanaged["result"].is_null());
+    publish(&mut writer, root, 1);
+    let legacy = selected(&mut reader, OWNER);
+    assert_eq!(legacy["ok"], true, "{legacy}");
+    assert!(legacy["result"].is_null());
+    assert_eq!(selected(&mut reader, LINKED)["error"]["kind"], "cache");
+    let refresh = writer.try_stage("West", false, true);
+    assert_eq!(
+        writer.commit(refresh["result"]["token"].clone(), OWNER)["ok"],
+        true
+    );
+    let id = document(&marker(root))["publicationId"].clone();
+    assert_eq!(selected(&mut reader, OWNER)["result"], id);
+    assert_eq!(save(&mut reader, LINKED, 20.0)["ok"], true);
+    assert_eq!(selected(&mut reader, LINKED)["error"]["kind"], "cache");
+    associate(&mut writer);
+    assert_eq!(selected(&mut reader, LINKED)["result"], id);
+    assert_eq!(forget(&mut writer, OWNER)["result"]["removed"], true);
+    assert_eq!(selected(&mut reader, OWNER)["error"]["kind"], "cache");
+    assert_eq!(selected(&mut reader, LINKED)["result"], id);
+    assert_eq!(forget(&mut writer, LINKED)["result"]["removed"], true);
+    assert_eq!(selected(&mut reader, LINKED)["error"]["kind"], "cache");
+    assert_eq!(selected(&mut reader, "bad")["error"]["kind"], "validation");
+}
+
 fn remaining_offline_reader(version: u64) {
     let temp = TestDirectory::new();
     let root = &temp.0;

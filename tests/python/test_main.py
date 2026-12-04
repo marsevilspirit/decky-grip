@@ -797,6 +797,20 @@ class PluginBridgeTests(unittest.IsolatedAsyncioTestCase):
             await plugin.get_guide_image(url, False, guide_id=guide["guideId"])
         self.sidecar.request.assert_not_called()
 
+    async def test_reader_publication_preserves_the_selected_game_and_rejections(self):
+        plugin = self.plugin()
+        guide_id = "heybox-249c72219fed"
+        for publication in (None, "a" * 32):
+            self.sidecar.responses["guides.get_publication"] = publication
+            self.assertEqual(await plugin.get_guide_publication(guide_id, "456"), publication)
+            self.sidecar.request.assert_called_with(
+                "guides.get_publication", {"guide_id": guide_id, "app_id": "456"},
+                timeout=RustSidecar.LONG_RESPONSE_TIMEOUT_SECONDS,
+            )
+        self.sidecar.responses["guides.get_publication"] = RustSidecarError("withdrawn", kind="cache")
+        with self.assertRaisesRegex(RustSidecarError, "withdrawn"):
+            await plugin.get_guide_publication(guide_id, "456")
+
     async def test_linking_an_offline_copy_is_separate_from_downloading_and_preserves_failures(self):
         plugin = self.plugin()
         guide_id = "heybox-249c72219fed"

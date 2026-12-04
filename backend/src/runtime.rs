@@ -149,6 +149,7 @@ fn guide_request_id(work: &Work) -> Option<&str> {
         method,
         "guides.get"
             | "guides.get_cached"
+            | "guides.get_publication"
             | "guides.link_offline"
             | "guides.remove_offline"
             | "guides.prepare"
@@ -400,13 +401,14 @@ fn dispatch_general(
                 "total": urls.len(),
             }))
         }
-        "guides.link_offline" => {
-            let fields: &[&str] =
-                if params.is_some_and(|p| p.get("reimport_publication_id").is_some()) {
-                    &["guide_id", "app_id", "reimport_publication_id"]
-                } else {
-                    &["guide_id", "app_id"]
-                };
+        "guides.link_offline" | "guides.get_publication" => {
+            let fields: &[&str] = if method == "guides.link_offline"
+                && params.is_some_and(|p| p.get("reimport_publication_id").is_some())
+            {
+                &["guide_id", "app_id", "reimport_publication_id"]
+            } else {
+                &["guide_id", "app_id"]
+            };
             let object = params_with_fields(params, fields)?;
             let reimport_id = object
                 .get("reimport_publication_id")
@@ -428,6 +430,12 @@ fn dispatch_general(
                 .as_str()
                 .ok_or(StoreError::Validation("invalid app_id"))?;
             crate::reader_positions::validate_guide_key(&format!("{app_id}:{guide_id}"))?;
+            if method == "guides.get_publication" {
+                return guides
+                    .reader_publication(guide_id, app_id)
+                    .map(|id| json!(id))
+                    .map_err(RequestError::Guide);
+            }
             guides
                 .link_offline(guide_id, app_id, reader_store, images, reimport_id)
                 .map(Value::Bool)

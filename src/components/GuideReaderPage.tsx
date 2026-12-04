@@ -46,7 +46,11 @@ import {
   type GuideSearchIndex,
   type GuideSearchResult,
 } from "../reader/search";
-import { makeGuideKey, type GuideIdentity } from "../steam/guide-key";
+import {
+  isHeyboxGuideId,
+  makeGuideKey,
+  type GuideIdentity,
+} from "../steam/guide-key";
 import {
   Focusable,
   useNativeScrollOnGamepadDirection,
@@ -146,9 +150,15 @@ export function GuideReaderPage({
     downloadTask?.phase === "canceling";
   const canCancelUpdate =
     downloadTask?.phase === "downloading" && !downloadProgress?.publishing;
-  const initialSnapshot = identity ? cache.peek(identity) : null;
-  const [loaded, setLoaded] = useState<ReaderSessionSnapshot | null>(
-    initialSnapshot,
+  const initialSnapshot = identity ? cache.peekForOpen(identity) : null;
+  const guideKey = identity ? makeGuideKey(identity) : null;
+  const [view, setView] = useState({ guideKey, snapshot: initialSnapshot });
+  const loaded = view.guideKey === guideKey ? view.snapshot : null;
+  const setLoaded = useCallback(
+    (snapshot: ReaderSessionSnapshot | null) => {
+      setView({ guideKey, snapshot });
+    },
+    [guideKey],
   );
   const [loading, setLoading] = useState(initialSnapshot === null);
   const [showLoadingIndicator, setShowLoadingIndicator] = useState(false);
@@ -521,7 +531,7 @@ export function GuideReaderPage({
     }
 
     let canceled = false;
-    const cached = cache.peek(identity);
+    const cached = cache.peekForOpen(identity);
     const held =
       loadedRef.current?.guide.guideId === identity.guideId
         ? loadedRef.current
@@ -586,14 +596,20 @@ export function GuideReaderPage({
           );
         }
       })
-      .catch((reason: unknown) => {
+      .catch(async (reason: unknown) => {
         if (!canceled) {
-          const heldFallback =
+          const held =
             loadedRef.current?.guide.guideId === identity.guideId
               ? loadedRef.current
               : null;
-          const fallback = cache.peek(identity) ?? heldFallback;
+          const fallback = isHeyboxGuideId(identity.guideId)
+            ? forceRefresh && held
+              ? await cache.load(identity).catch(() => null)
+              : null
+            : (cache.peek(identity) ?? held);
+          if (canceled) return;
           if (fallback === null) {
+            setLoaded(null);
             setError(errorMessage(reason));
             performance.failIdentity(
               identity,
@@ -823,21 +839,42 @@ export function GuideReaderPage({
     )
       return;
     const next = cache.peek(identity);
-    if (!next || next.guide === loadedRef.current?.guide) return;
-    const captured =
-      checkpoint.canPersist && scrollerRef.current && contentRef.current
-        ? captureReaderPosition(
-            scrollerRef.current,
-            contentRef.current,
-            readerRef.current?.viewport.anchors ?? undefined,
-          )
-        : null;
-    if (captured) void persistPosition(captured);
-    setLoaded({
-      ...next,
-      position: captured ? { ...captured, updatedAt: 0 } : next.position,
-    });
-    setGuideSwitcherRevision((revision) => revision + 1);
+    if (!next || !loadedRef.current || next.guide === loadedRef.current.guide)
+      return;
+    let canceled = false;
+    const adopt = (snapshot: ReaderSessionSnapshot) => {
+      if (canceled) return;
+      const captured =
+        checkpoint.canPersist && scrollerRef.current && contentRef.current
+          ? captureReaderPosition(
+              scrollerRef.current,
+              contentRef.current,
+              readerRef.current?.viewport.anchors ?? undefined,
+            )
+          : null;
+      if (captured) void persistPosition(captured);
+      setLoaded({
+        ...snapshot,
+        position: captured ? { ...captured, updatedAt: 0 } : snapshot.position,
+      });
+      setGuideSwitcherRevision((revision) => revision + 1);
+    };
+    if (isHeyboxGuideId(identity.guideId)) {
+      void cache
+        .load(identity)
+        .then(adopt)
+        .catch((reason: unknown) => {
+          if (!canceled) {
+            setLoaded(null);
+            setError(errorMessage(reason));
+          }
+        });
+    } else {
+      adopt(next);
+    }
+    return () => {
+      canceled = true;
+    };
   }, [
     cache,
     downloadTask,

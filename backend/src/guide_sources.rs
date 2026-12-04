@@ -381,7 +381,7 @@ pub(crate) fn edition_record(cache: &Path, id: &str) -> io::Result<Option<Value>
     Ok(current_record(cache, id)?.filter(supersedes_legacy_body))
 }
 
-pub(crate) fn current_record(cache: &Path, id: &str) -> io::Result<Option<Value>> {
+fn selected_record(cache: &Path, id: &str) -> io::Result<Option<(PathBuf, Value)>> {
     if heybox_id(id).is_none() {
         return Ok(None);
     }
@@ -393,20 +393,48 @@ pub(crate) fn current_record(cache: &Path, id: &str) -> io::Result<Option<Value>
     }
     let path = directory.join(format!("{id}.json"));
     let record = read_record(&path, id)?.map(|(record, _)| record);
-    if let Some(ready) = record
-        .as_ref()
-        .filter(|r| r["appIds"].as_array().is_some_and(Vec::is_empty))
-    {
-        if Readers::load(&path, ready)?.apps.is_empty() {
-            return Err(io::Error::other("guide edition has no local readers"));
-        }
-    }
     if floor(&path)? && record.as_ref().is_none_or(|r| r["version"] != 2) {
         return Err(io::Error::other(
             "guide requires its published v2 edition; explicitly refresh to recover",
         ));
     }
-    Ok(record)
+    Ok(record.map(|r| (path, r)))
+}
+
+pub(crate) fn current_record(cache: &Path, id: &str) -> io::Result<Option<Value>> {
+    let Some((path, record)) = selected_record(cache, id)? else {
+        return Ok(None);
+    };
+    if record["appIds"].as_array().is_some_and(Vec::is_empty)
+        && Readers::load(&path, &record)?.apps.is_empty()
+    {
+        return Err(io::Error::other("guide edition has no local readers"));
+    }
+    Ok(Some(record))
+}
+
+/// An app-scoped, read-only check for a foreground reader. A legacy body has
+/// no immutable edition ID; a withdrawn guide or unlinked game must not use it.
+pub(crate) fn reader_publication(
+    cache: &Path,
+    guide: &str,
+    app: &str,
+) -> io::Result<Option<String>> {
+    let Some((path, record)) = selected_record(cache, guide)? else {
+        return Ok(None);
+    };
+    let signed = record["appIds"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("此离线攻略已撤回"))?;
+    if !signed.iter().any(|id| id == app)
+        && !Readers::load(&path, &record)?
+            .apps
+            .iter()
+            .any(|id| id == app)
+    {
+        return Err(io::Error::other("此游戏未关联当前离线攻略"));
+    }
+    Ok((record["version"] == 2).then(|| record["publicationId"].as_str().unwrap().to_owned()))
 }
 
 pub(crate) fn reimport_publication_id(cache: &Path, id: &str) -> io::Result<Option<String>> {

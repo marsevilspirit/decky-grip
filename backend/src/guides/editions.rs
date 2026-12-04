@@ -1,6 +1,15 @@
 use super::*;
 
 impl GuideReader {
+    pub(crate) fn reader_publication(
+        &self,
+        guide_id: &str,
+        app_id: &str,
+    ) -> Result<Option<String>, GuideError> {
+        crate::guide_sources::reader_publication(&self.cache_directory, guide_id, app_id)
+            .map_err(publication_error)
+    }
+
     pub(crate) fn reimport_publication_id(
         &self,
         guide_id: &str,

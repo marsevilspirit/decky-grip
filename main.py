@@ -334,6 +334,14 @@ class Plugin:
             "guides.discard", {"guide_id": guide_id, "token": token}
         )
 
+    async def get_guide_publication(self, guide_id: str, app_id: str):
+        return await self._run_executor_io(
+            self._sidecar.request,
+            "guides.get_publication",
+            {"guide_id": guide_id, "app_id": app_id},
+            timeout=RustSidecar.LONG_RESPONSE_TIMEOUT_SECONDS,
+        )
+
     async def link_offline_guide(self, guide_id: str, app_id: str, reimport_publication_id=_OMITTED):
         params = {"guide_id": guide_id, "app_id": app_id}
         if reimport_publication_id is not _OMITTED:

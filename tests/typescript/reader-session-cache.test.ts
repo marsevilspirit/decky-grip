@@ -67,6 +67,32 @@ function backend(overrides: Partial<ReaderSessionBackend> = {}) {
 }
 
 describe("ReaderSessionCache", () => {
+  it("rejects a late receipt from an earlier open of the same published guide", async () => {
+    const target = { appId: identity.appId, guideId: "heybox-249c72219fed" };
+    const oldId = "a".repeat(32);
+    const newId = "b".repeat(32);
+    let body = {
+      ...guide("East"),
+      guideId: target.guideId,
+      publicationId: oldId,
+    };
+    const check = vi.fn(async () => body.publicationId);
+    const fetch = vi.fn(async () => body);
+    const cache = new ReaderSessionCache(
+      backend({ getGuide: fetch, getGuidePublication: check }),
+    );
+    await cache.load(target);
+    const earlierCheck = deferred<string>();
+    check.mockImplementationOnce(() => earlierCheck.promise);
+    const earlierOpen = cache.load(target);
+    body = { ...body, title: "West", publicationId: newId };
+    expect((await cache.load(target)).guide.title).toBe("West");
+    earlierCheck.resolve(oldId);
+    await expect(earlierOpen).rejects.toThrow("打开请求已过期");
+    expect((await cache.load(target)).guide.title).toBe("West");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("adopts committed bodies without losing in-flight positions or resurrecting stale preloads", async () => {
     const preload = deferred<DownloadedGuide | null>();
     const save = deferred<ReaderPosition>();

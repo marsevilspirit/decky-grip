@@ -13,6 +13,7 @@ import {
   clearImageCache,
   getCachedGuide,
   getGuideLibrary,
+  getGuidePublication,
   getGuideImage,
   getGuideDownloadStatus,
   getPositions,
@@ -127,6 +128,7 @@ export default definePlugin(() => {
   let recentGuidesGeneration = 0;
   const readerCache = new ReaderSessionCache(
     {
+      getGuidePublication,
       getCachedGuide: (guideId) => getCachedGuide(guideId, true),
       getGuide: async (identity, forceRefresh) => {
         if (!forceRefresh) {
@@ -356,7 +358,7 @@ export default definePlugin(() => {
         readerPerformance.bind(performanceTrace, identity);
       }
 
-      const warmSnapshot = readerCache.peek(identity);
+      const warmSnapshot = readerCache.peekForOpen(identity);
       if (performanceTrace && warmSnapshot) {
         readerPerformance.markCacheReady(identity, "memory");
       }

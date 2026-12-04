@@ -112,6 +112,11 @@ export const getGuideDownloadStatus = callable<
   GuideDownloadStatus
 >("get_guide_download_status");
 
+export const getGuidePublication = callable<
+  [guideId: string, appId: string],
+  string | null
+>("get_guide_publication");
+
 export const linkOfflineGuide = callable<
   [guideId: string, appId: string, reimportPublicationId?: string],
   boolean
