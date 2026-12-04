@@ -258,7 +258,9 @@ impl ReaderPositionStore {
         let removed = document.positions.remove(key).is_some();
         if let Some(publication) = &publication {
             publication
-                .forget(app, id, removed)
+                .forget(app, id, removed, |owner| {
+                    document.positions.contains_key(&format!("{owner}:{id}"))
+                })
                 .map_err(|_| StoreError::Storage("could not revoke guide association"))?;
         }
         if removed {

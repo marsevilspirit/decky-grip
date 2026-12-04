@@ -14,6 +14,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+mod readers;
+use readers::Readers;
+
 const MAX_RECORD: u64 = 64 * 1024;
 const DIRECTORY: &str = "guide-sources-v1";
 
@@ -144,8 +147,10 @@ impl Publication {
     /// A first, unpublished import reserves a private epoch. Readers continue to
     /// use their normal offline files until the new publication actually commits.
     pub(crate) fn current(&self, id: &str, stage: bool) -> io::Result<Option<[u8; 32]>> {
-        if let Some((_, fingerprint)) = read_record(&self.marker, id)? {
-            return Ok(Some(fingerprint));
+        if let Some((record, fingerprint)) = read_record(&self.marker, id)? {
+            return Ok(Some(
+                Readers::load(&self.marker, &record)?.fingerprint(fingerprint),
+            ));
         }
         let epoch = self.marker.with_extension("epoch");
         match read_bounded_regular_file(&epoch, 32, None) {
@@ -164,44 +169,6 @@ impl Publication {
 
     pub(super) fn record(&self, id: &str) -> io::Result<Option<Value>> {
         read_record(&self.marker, id).map(|r| r.map(|(record, _)| record))
-    }
-
-    pub(crate) fn forget(&self, app: &str, id: &str, row_exists: bool) -> io::Result<()> {
-        let path = &self.marker;
-        let Some((mut record, _)) = read_record(path, id)? else {
-            if row_exists {
-                self.revoke_unpublished()?;
-            }
-            return Ok(());
-        };
-        let version = record["version"].as_u64().unwrap();
-        if record["state"] == "pending" {
-            if row_exists {
-                pending(path, id, version)?;
-            }
-            return Ok(());
-        }
-        let apps = record["appIds"]
-            .as_array_mut()
-            .ok_or_else(|| io::Error::other("invalid publication apps"))?;
-        let before = apps.len();
-        apps.retain(|value| value.as_str() != Some(app));
-        if apps.len() == before {
-            return Ok(());
-        }
-        if apps.is_empty() {
-            pending(path, id, version)?;
-            if version == 2 {
-                crate::edition_files::reclaim(
-                    &self._scope.directory.with_file_name("guides"),
-                    id,
-                    None,
-                )?;
-            }
-        } else {
-            replace(path, &record)?;
-        }
-        Ok(())
     }
 
     pub(crate) fn pending(&self, id: &str) -> io::Result<()> {
@@ -364,10 +331,9 @@ fn valid_record(record: &Value, id: &str) -> bool {
     let Some(apps) = record["appIds"].as_array() else {
         return false;
     };
-    if apps.is_empty()
-        || !apps
-            .iter()
-            .all(|a| a.as_str().is_some_and(crate::positions::valid_id))
+    if !apps
+        .iter()
+        .all(|a| a.as_str().is_some_and(crate::positions::valid_id))
         || !apps
             .windows(2)
             .all(|pair| pair[0].as_str() < pair[1].as_str())
@@ -427,6 +393,14 @@ pub(crate) fn current_record(cache: &Path, id: &str) -> io::Result<Option<Value>
     }
     let path = directory.join(format!("{id}.json"));
     let record = read_record(&path, id)?.map(|(record, _)| record);
+    if let Some(ready) = record
+        .as_ref()
+        .filter(|r| r["appIds"].as_array().is_some_and(Vec::is_empty))
+    {
+        if Readers::load(&path, ready)?.apps.is_empty() {
+            return Err(io::Error::other("guide edition has no local readers"));
+        }
+    }
     if floor(&path)? && record.as_ref().is_none_or(|r| r["version"] != 2) {
         return Err(io::Error::other(
             "guide requires its published v2 edition; explicitly refresh to recover",

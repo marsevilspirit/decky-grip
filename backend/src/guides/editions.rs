@@ -22,18 +22,25 @@ impl GuideReader {
         crate::reader_positions::validate_guide_key(&key)
             .map_err(|e| GuideError::validation(e.message()))?;
         self.guide_locks.with(guide_id, || {
-            let _scope = Scope::lock(&self.cache_directory).map_err(publication_error)?;
-            if let Some(expected) = reimport_id {
+            let scope = Scope::lock(&self.cache_directory).map_err(publication_error)?;
+            let record = if let Some(expected) = reimport_id {
                 // This only authorizes a future download. The tombstone remains selected.
                 if self.reimport_publication_id(guide_id)?.as_deref() != Some(expected) {
                     return Err(GuideError::cache("撤回的指南版本已变化，请重新检查"));
                 }
+                crate::guide_sources::current_record(&self.cache_directory, guide_id)
+                    .map_err(publication_error)?
             } else {
-                self.require_complete_offline(guide_id, images)?;
-            }
+                self.require_complete_offline(guide_id, images)?
+            };
             positions
                 .link_if_missing(&key)
                 .map_err(|e| GuideError::cache(e.message()))?;
+            if let Some(record) = record {
+                scope
+                    .link_reader(guide_id, app_id, &record)
+                    .map_err(publication_error)?;
+            }
             Ok(true)
         })
     }
@@ -42,7 +49,7 @@ impl GuideReader {
         &self,
         guide_id: &str,
         images: &GuideImageCache,
-    ) -> Result<(), GuideError> {
+    ) -> Result<Option<Value>, GuideError> {
         let record = crate::guide_sources::current_record(&self.cache_directory, guide_id)
             .map_err(publication_error)?;
         let guide = self
@@ -65,7 +72,7 @@ impl GuideReader {
                 return Err(GuideError::cache("已发布图片校验失败"));
             }
         }
-        Ok(())
+        Ok(record)
     }
 
     pub fn refresh_image(
@@ -108,13 +115,14 @@ impl GuideReader {
         if bytes.len() as u64 > MAX_CACHE_BYTES {
             return Err(GuideError::cache("指南正文过大"));
         }
-        let mut receipt = Publication::ready(guide, binding.app, &binding.apps, Default::default())
+        let mut receipt = Publication::ready(guide, binding.app, &[], Default::default())
             .map_err(publication_error)?;
         let id = receipt["publicationId"].as_str().unwrap().to_owned();
         let installed = self.stage_edition(&mut receipt, &bytes, staged, images)?;
         binding
             .store
-            .with_existing_apps(&format!("{}:{guide}", binding.app), |apps| {
+            .with_existing_apps(&format!("{}:{guide}", binding.app), |mut apps| {
+                publication.publishable_apps(guide, binding.app, &mut apps)?;
                 receipt["appIds"] = json!(apps);
                 publication.switch_edition(&receipt, installed)
             })

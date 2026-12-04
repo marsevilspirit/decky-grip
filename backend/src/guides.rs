@@ -609,7 +609,8 @@ impl GuideReader {
                 {
                     return Err(GuideError::cache("请主动重新下载此指南以更新离线图片"));
                 }
-                let migrating = publish && self.has_legacy_body(guide_id)?;
+                let migrating =
+                    publish && (previous.is_some() || self.has_legacy_body(guide_id)?);
                 if let Some(binding) = association
                     .as_ref()
                     .filter(|_| candidate.refresh.is_some() || migrating)
