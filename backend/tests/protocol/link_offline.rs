@@ -131,6 +131,8 @@ fn linking_does_not_substitute_the_legacy_image_for_a_missing_published_image() 
     assert_eq!(writer.commit(token, "7")["ok"], true);
     let token = writer.stage("Current", true);
     assert_eq!(writer.commit(token, "7")["ok"], true);
+    assert!(!root.join("guides").join(format!("{ID}.json")).exists());
+    assert!(!images.join(&filename).exists());
     let receipt = document(&marker(root));
     let id = receipt["publicationId"].as_str().unwrap();
     let params = json!({"guide_id":ID,"publication_id":id,"url":URL});
